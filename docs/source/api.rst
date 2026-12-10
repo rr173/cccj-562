@@ -13,6 +13,7 @@ API Reference
    api/observers_api
    api/observers
    api/observers_polling
+   api/persistence
    api/utils
    api/utils_dirsnapshot
    api/utils_errors

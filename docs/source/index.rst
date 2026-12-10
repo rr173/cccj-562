@@ -40,6 +40,7 @@ User's Guide
    installation
    quickstart
    examples
+   persistence
    api
    hacking
 

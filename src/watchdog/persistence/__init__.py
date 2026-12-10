@@ -1,0 +1,57 @@
+"""Persistent directory snapshots and durable change views.
+
+This package adds a crash-safe persistence layer on top of watchdog's recursive
+directory monitoring:
+
+* :mod:`watchdog.persistence.scanner`
+    Recursive directory scans that only capture relative paths, entry type,
+    size and modification time -- never file contents.
+* :mod:`watchdog.persistence.store`
+    A SQLite-backed store holding a current directory state, immutable named
+    snapshots, an append-only change log and per-consumer views with their own
+    acknowledgement positions.
+* :mod:`watchdog.persistence.reconcile`
+    Reconciliation of the persisted state against the live tree after an
+    :class:`~watchdog.events.EventsLostEvent`, with protection against stale
+    scan results overwriting fresher observed state.
+* :mod:`watchdog.persistence.watcher`
+    A high-level service wiring an in-memory watchdog observer to the store,
+    including background reconciliation and database maintenance.
+
+The storage guarantees are:
+
+* Views are fixed directory-state views identified by name; they can be closed
+  and reopened (including after the database itself is closed and reopened)
+  until explicitly released.
+* Every view owns an independent acknowledgement position. Unacknowledged
+  changes are never reclaimed, even when another consumer is far ahead.
+* Every write is a single SQLite transaction with ``synchronous=FULL`` on a
+  WAL database, so a process exit in the middle of a batch never leaves a
+  partially applied batch visible and never loses previously committed work.
+"""
+
+from __future__ import annotations
+
+from watchdog.persistence.reconcile import Reconciler, ReconcileResult
+from watchdog.persistence.scanner import DirEntry, scan_tree
+from watchdog.persistence.store import (
+    ChangeRecord,
+    SnapshotInfo,
+    SnapshotStore,
+    ViewHandle,
+    ViewInfo,
+)
+from watchdog.persistence.watcher import PersistentDirectoryWatcher
+
+__all__ = [
+    "ChangeRecord",
+    "DirEntry",
+    "PersistentDirectoryWatcher",
+    "ReconcileResult",
+    "Reconciler",
+    "SnapshotInfo",
+    "SnapshotStore",
+    "ViewHandle",
+    "ViewInfo",
+    "scan_tree",
+]

@@ -77,6 +77,8 @@ SOURCE_WATCH = "watch"
 SOURCE_RECONCILE = "reconcile"
 #: Origin for changes submitted through an idempotent caller request.
 SOURCE_REQUEST = "request"
+#: Origin for the atomic state transition published by a batch hold/return.
+SOURCE_BATCH_HOLD = "batch_hold"
 
 #: Prefix for snapshots that back named views.
 _VIEW_SNAPSHOT_PREFIX = "__view__:"
@@ -234,6 +236,52 @@ CREATE TABLE IF NOT EXISTS committed_requests (
     position    INTEGER NOT NULL,
     created_at  REAL NOT NULL
 );
+
+-- Batch withhold/return (batch hold) state. A withhold request moves a set of
+-- regular files out of the watched root into a service-private hold area on
+-- the same filesystem; a return request moves the whole batch back. The batch
+-- transition of the indexed directory state (entries + changes) is published
+-- in one transaction only after every filesystem move has been durably
+-- recorded, so a fixed view can only observe the paths jointly before or
+-- after the operation. ``hold_items`` is the write-ahead per-file progress
+-- log used by crash recovery: a killed process leaves a resumable saga, never
+-- a half-applied batch visible to views.
+CREATE TABLE IF NOT EXISTS hold_batches (
+    batch_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    withhold_request_id TEXT NOT NULL UNIQUE,
+    status             TEXT NOT NULL,
+    hold_root          TEXT NOT NULL,
+    paths_json         TEXT NOT NULL,
+    fingerprint        TEXT NOT NULL,
+    created_at         REAL NOT NULL,
+    updated_at         REAL NOT NULL,
+    completed_at       REAL
+);
+
+CREATE TABLE IF NOT EXISTS hold_items (
+    batch_id   INTEGER NOT NULL REFERENCES hold_batches(batch_id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    dev        INTEGER,
+    ino        INTEGER,
+    hold_path  TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (batch_id, path)
+);
+
+CREATE TABLE IF NOT EXISTS hold_requests (
+    request_id  TEXT PRIMARY KEY,
+    operation   TEXT NOT NULL,
+    batch_id    INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    result_json TEXT,
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
 """
 
 
@@ -277,6 +325,55 @@ class NodeFenced(PersistenceError):
     sets a write fence. Any late write (including an observer event that raced
     the fence) is rejected; callers must retry against the new active node.
     """
+
+
+class HoldGate:
+    """In-process marker for relative paths inside an active batch transition.
+
+    The SQLite tables are the durable record of batch state; this gate only
+    coordinates live in-process observers and reconciliation scans while a
+    batch's filesystem moves are in flight. Watcher events for gated paths are
+    suppressed and scans are re-anchored to the store's current state for those
+    paths, so the one atomic batch publication remains the single linearization
+    point for fixed views. The gate never participates in view creation: views
+    read ``entries``/snapshots, which only change inside the publishing
+    transaction.
+    """
+
+    __slots__ = ("_lock", "_managed")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        # Relative path -> batch id owning the active transition.
+        self._managed: dict[str, int] = {}
+
+    def acquire(self, batch_id: int, paths: Iterable[str]) -> None:
+        """Mark *paths* as managed by the transition of *batch_id*."""
+        with self._lock:
+            for path in paths:
+                self._managed[path] = int(batch_id)
+
+    def release(self, batch_id: int, paths: Iterable[str] | None = None) -> None:
+        """Clear markers owned by *batch_id* (all its paths when *paths* is None)."""
+        with self._lock:
+            if paths is None:
+                for path, owner in list(self._managed.items()):
+                    if owner == int(batch_id):
+                        del self._managed[path]
+            else:
+                for path in paths:
+                    if self._managed.get(path) == int(batch_id):
+                        del self._managed[path]
+
+    def is_managed(self, path: str) -> bool:
+        """Whether *path* currently belongs to an in-process batch transition."""
+        with self._lock:
+            return path in self._managed
+
+    def managed_paths(self) -> dict[str, int]:
+        """Return a copy of the path -> batch id marker map."""
+        with self._lock:
+            return dict(self._managed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,6 +566,12 @@ class SnapshotStore:
         # In-memory write fence for switch-over. Once set, every ordinary write
         # transaction is rejected even if a caller still holds a reference.
         self._write_fenced = False
+        # Coordination state for batch withhold/return sagas. The gate is read
+        # by the live watcher/reconciler; the lock serializes batch transitions
+        # in this process (the SQLite lock serializes their transactions).
+        self.hold_gate = HoldGate()
+        self.hold_lock = threading.RLock()
+        self._batch_hold_controller: Any = None
         self._conn = self._connect(db_path)
         with self._write_tx() as conn:
             conn.executescript(_SCHEMA)
@@ -2248,6 +2351,72 @@ class SnapshotStore:
     def find_inspection_report(self, publish_key: str) -> PublishStatus | None:
         """Resolve a publication by its idempotency key (``None`` if unknown)."""
         return self.inspection.find_report(publish_key)
+
+    # ------------------------------------------------------------------ batch hold
+
+    def batch_hold_controller(self, hold_dir: str | None = None) -> Any:
+        """Return the process-shared :class:`~watchdog.persistence.batch_hold.BatchHoldController`.
+
+        The controller owns the batch withhold/return filesystem saga and its
+        durable request/batch tables. A custom *hold_dir* is only honored when
+        the shared controller is created; later calls return the same instance.
+        """
+        if self._batch_hold_controller is None:
+            from watchdog.persistence.batch_hold import BatchHoldController
+
+            self._batch_hold_controller = BatchHoldController(self, hold_dir=hold_dir)
+        return self._batch_hold_controller
+
+    @property
+    def batch_hold(self) -> Any:
+        """The shared batch withhold/return controller bound to this store."""
+        return self.batch_hold_controller()
+
+    def withhold_batch(
+        self,
+        paths: Iterable[str],
+        request_id: str,
+        *,
+        hold_dir: str | None = None,
+    ) -> Any:
+        """Withhold a set of regular files (see
+        :meth:`watchdog.persistence.batch_hold.BatchHoldController.withhold`)."""
+        return self.batch_hold_controller(hold_dir).withhold(paths, request_id)
+
+    def hold_batch(
+        self,
+        paths: Iterable[str],
+        request_id: str,
+        *,
+        hold_dir: str | None = None,
+    ) -> Any:
+        """Alias for :meth:`withhold_batch`."""
+        return self.withhold_batch(paths, request_id, hold_dir=hold_dir)
+
+    def return_held_batch(self, batch_id: int, request_id: str) -> Any:
+        """Return a held batch in place (see
+        :meth:`watchdog.persistence.batch_hold.BatchHoldController.return_batch`)."""
+        return self.batch_hold.return_batch(batch_id, request_id)
+
+    def return_batch(self, batch_id: int, request_id: str) -> Any:
+        """Alias for :meth:`return_held_batch`."""
+        return self.return_held_batch(batch_id, request_id)
+
+    def get_hold_batch(self, batch_id: int) -> Any:
+        """Return durable metadata and item state for a hold batch."""
+        return self.batch_hold.get_batch(batch_id)
+
+    def get_batch_hold(self, batch_id: int) -> Any:
+        """Alias for :meth:`get_hold_batch`."""
+        return self.get_hold_batch(batch_id)
+
+    def get_hold_request(self, request_id: str) -> Any | None:
+        """Return the stored final verdict of a batch hold/return request."""
+        return self.batch_hold.get_request(request_id)
+
+    def recover_batch_holds(self) -> list[Any]:
+        """Converge any batch saga interrupted by a process exit."""
+        return self.batch_hold.recover()
 
 
 # ---------------------------------------------------------------------- helpers

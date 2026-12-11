@@ -33,6 +33,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from watchdog.persistence.replication import IndexHttpClient
+from watchdog.persistence.batch_hold import (
+    BatchHoldConflict,
+    BatchHoldNotFound,
+    BatchHoldValidationError,
+    BatchReturnConflict,
+    batch_hold_to_dict,
+)
 from watchdog.persistence.inspection import (
     BatchStale,
     InspectionAlreadyPublished,
@@ -126,6 +133,7 @@ class IndexService:
         bootstrap: bool = True,
         store: SnapshotStore | None = None,
         request_timeout: float = 15.0,
+        hold_dir: str | None = None,
     ) -> None:
         self.db_path = db_path
         self.root = os.path.abspath(root)
@@ -137,6 +145,7 @@ class IndexService:
         self.enable_observer = enable_observer
         self.bootstrap = bootstrap
         self.request_timeout = request_timeout
+        self.hold_dir = hold_dir
 
         if store is not None:
             self.store = store
@@ -171,6 +180,13 @@ class IndexService:
                 vacuum_wal_bytes=vacuum_wal_bytes,
                 ingest_enabled=(self.role == ROLE_ACTIVE),
             )
+
+        # Batch withhold/return interface. Construction runs crash-saga recovery
+        # before the HTTP server and observer start accepting/recording events.
+        self.batch_holds = self.store.batch_hold_controller(hold_dir)
+        # Keep the service's controller as the store-shared instance even when
+        # the store property would otherwise construct its own default.
+        self.store._batch_hold_controller = self.batch_holds  # noqa: SLF001
 
         self._sessions: dict[str, ReaderSession] = {}
         self._sessions_lock = threading.Lock()
@@ -489,9 +505,15 @@ class IndexService:
 
     def request_payload(self, request_id: str) -> dict[str, Any]:
         verdict = self.store.get_committed_request(request_id)
-        if verdict is None:
-            raise ServiceHttpError(404, {"error": "unknown_request", "request_id": request_id})
-        return {"request_id": request_id, "committed": True, **verdict}
+        if verdict is not None:
+            return {"request_id": request_id, "committed": True, **verdict}
+        # Batch withhold/return request numbers live in the dedicated hold
+        # request table but are queryable through the same request namespace.
+        hold_verdict = self.batch_holds.get_request(request_id)
+        if hold_verdict is not None:
+            return {"request_id": request_id, "committed": hold_verdict.status == "committed",
+                    "kind": "batch_hold", **hold_verdict.to_dict()}
+        raise ServiceHttpError(404, {"error": "unknown_request", "request_id": request_id})
 
     def create_snapshot_payload(self, name: str | None) -> dict[str, Any]:
         self._require_active()
@@ -606,6 +628,66 @@ class IndexService:
             "reset": outcome.reset,
         }
 
+    # ------------------------------------------------------------------ batch hold
+
+    def withhold_batch_payload(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_active()
+        request_id = body.get("request_id") or body.get("request")
+        paths = body.get("paths")
+        if paths is None:
+            paths = body.get("files") or body.get("path")
+        if not isinstance(request_id, str) or not request_id:
+            raise ServiceHttpError(400, {"error": "request_id required"})
+        if isinstance(paths, str):
+            paths = [paths]
+        if not isinstance(paths, list) or not paths:
+            raise ServiceHttpError(400, {"error": "paths (non-empty list of relative paths) required"})
+        batch = self.batch_holds.withhold(paths, request_id)
+        return batch_hold_to_dict(batch)
+
+    def return_batch_payload(self, batch_id: int | str, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_active()
+        request_id = body.get("request_id") or body.get("request")
+        if not isinstance(request_id, str) or not request_id:
+            raise ServiceHttpError(400, {"error": "request_id required"})
+        batch = self.batch_holds.return_batch(batch_id, request_id)
+        return batch_hold_to_dict(batch)
+
+    def batch_hold_payload(self, batch_id: int | str) -> dict[str, Any]:
+        return batch_hold_to_dict(self.batch_holds.get_batch(batch_id))
+
+    def hold_request_payload(self, request_id: str) -> dict[str, Any]:
+        verdict = self.batch_holds.get_request(request_id)
+        if verdict is None:
+            raise ServiceHttpError(404, {"error": "hold_request_not_found", "request_id": request_id})
+        return verdict.to_dict()
+
+    def list_batch_holds_payload(self) -> list[dict[str, Any]]:
+        return [batch_hold_to_dict(batch) for batch in self.batch_holds.list_batches()]
+
+    # Direct Python action surface (no HTTP body dict) for in-process callers.
+    def withhold_files(self, paths: list[str] | tuple[str, ...], request_id: str) -> dict[str, Any]:
+        """Withhold a batch of files; returns the serialized :class:`BatchHold`."""
+        self._require_active()
+        return batch_hold_to_dict(self.batch_holds.withhold(paths, request_id))
+
+    def hold_files(self, paths: list[str] | tuple[str, ...], request_id: str) -> dict[str, Any]:
+        return self.withhold_files(paths, request_id)
+
+    def withdraw_files(self, paths: list[str] | tuple[str, ...], request_id: str) -> dict[str, Any]:
+        return self.withhold_files(paths, request_id)
+
+    def return_held_files(self, batch_id: int | str, request_id: str) -> dict[str, Any]:
+        """Return a held batch; returns the serialized :class:`BatchHold`."""
+        self._require_active()
+        return batch_hold_to_dict(self.batch_holds.return_batch(batch_id, request_id))
+
+    def return_files(self, batch_id: int | str, request_id: str) -> dict[str, Any]:
+        return self.return_held_files(batch_id, request_id)
+
+    def get_batch_hold(self, batch_id: int | str) -> dict[str, Any]:
+        return self.batch_hold_payload(batch_id)
+
 
 # ---------------------------------------------------------------------- HTTP handler
 
@@ -663,6 +745,37 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     503,
                     {"error": "node_fenced", "retryable": True, "message": str(exc)},
+                )
+            # Batch hold exceptions are PersistenceError subclasses, so their
+            # specific mappings must precede the generic PersistenceError clause.
+            except BatchReturnConflict as exc:
+                self._send_json(
+                    409,
+                    {
+                        "error": "batch_return_conflict",
+                        "batch_id": exc.batch_id,
+                        "conflicts": [item.to_dict() for item in exc.conflicts],
+                        "retryable": False,
+                        "message": str(exc),
+                    },
+                )
+            except BatchHoldNotFound as exc:
+                self._send_json(
+                    404, {"error": "batch_hold_not_found", "batch_id": str(exc.batch_id)}
+                )
+            except BatchHoldValidationError as exc:
+                self._send_json(
+                    400,
+                    {
+                        "error": "batch_hold_validation",
+                        "path": exc.path,
+                        "message": str(exc),
+                    },
+                )
+            except BatchHoldConflict as exc:
+                self._send_json(
+                    409,
+                    {"error": "batch_hold_conflict", "message": str(exc), "retryable": False},
                 )
             except PersistenceError as exc:
                 logger.exception("persistence error handling %s %s", method, path)
@@ -871,6 +984,59 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
                 report_id = int(path[len("/v1/reports/") :])
                 return svc.inspection_report_payload(report_id)
 
+            # ------------------------------------------------- batch hold/return API
+            if path in ("/v1/batch-holds", "/v1/holds", "/v1/batch-hold") and method == "POST":
+                return svc.withhold_batch_payload(self._read_json())
+
+            if path in ("/v1/batch-holds", "/v1/holds") and method == "GET":
+                return svc.list_batch_holds_payload()
+
+            if path in ("/v1/batches/hold", "/v1/withhold-batch", "/v1/withhold") and method == "POST":
+                return svc.withhold_batch_payload(self._read_json())
+
+            if path in ("/v1/return-batch", "/v1/return") and method == "POST":
+                body = self._read_json()
+                batch_id = body.get("batch_id") or body.get("batch") or body.get("batch_hold_id")
+                if batch_id is None:
+                    raise ServiceHttpError(400, {"error": "batch_id required"})
+                return svc.return_batch_payload(batch_id, body)
+
+            return_prefixes = (
+                "/v1/batch-holds/",
+                "/v1/batch-hold/",
+                "/v1/holds/",
+                "/v1/batches/",
+            )
+            for prefix in return_prefixes:
+                if path.startswith(prefix) and path.endswith("/return") and method == "POST":
+                    raw_id = path[len(prefix) : -len("/return")]
+                    return svc.return_batch_payload(raw_id, self._read_json())
+
+            get_prefixes = (
+                "/v1/batch-holds/",
+                "/v1/batch-hold/",
+                "/v1/holds/",
+                "/v1/batches/",
+            )
+            for prefix in get_prefixes:
+                if path.startswith(prefix) and method == "GET":
+                    raw_id = path[len(prefix) :]
+                    if "/" in raw_id:
+                        raise ServiceHttpError(404, {"error": "not_found"})
+                    return svc.batch_hold_payload(raw_id)
+
+            if path.startswith("/v1/hold-requests/") and method == "GET":
+                request_id = path[len("/v1/hold-requests/") :]
+                if "/" in request_id:
+                    raise ServiceHttpError(404, {"error": "not_found"})
+                return svc.hold_request_payload(request_id)
+
+            if path.startswith("/v1/batch-requests/") and method == "GET":
+                request_id = path[len("/v1/batch-requests/") :]
+                if "/" in request_id:
+                    raise ServiceHttpError(404, {"error": "not_found"})
+                return svc.hold_request_payload(request_id)
+
             if path == "/v1/writes" and method == "POST":
                 return svc.write_payload(self._read_json())
 
@@ -901,6 +1067,10 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
                         "/v1/inspections/{batch_id}/publish",
                         "/v1/inspections/{batch_id}/reopen",
                         "/v1/reports/{report_id}",
+                        "/v1/batch-holds",
+                        "/v1/batch-holds/{batch_id}",
+                        "/v1/batch-holds/{batch_id}/return",
+                        "/v1/hold-requests/{request_id}",
                         "/v1/writes",
                         "/v1/requests/{request_id}",
                     ],

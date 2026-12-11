@@ -514,7 +514,8 @@ class TestConcurrency:
         )
         batch = store.open_inspection_batch("d")
         errors: list[Exception] = []
-        barrier = threading.Barrier(4)
+        # Four worker threads plus one reader all rendezvous here.
+        barrier = threading.Barrier(5)
 
         def worker(offset: int) -> None:
             try:

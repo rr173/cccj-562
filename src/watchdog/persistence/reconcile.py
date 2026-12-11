@@ -94,6 +94,14 @@ class Reconciler:
             # Point-in-time observation of the live tree.
             scanned = dict(self._scanner(self._store.root))
 
+            # Batch withhold/return sagas own a set of paths while their
+            # renames are in flight. The scan may observe a partial move; keep
+            # those paths anchored to the durable current state below (unless a
+            # batch publication landed inside this round's overlay) so the
+            # reconciliation diff cannot publish a partial batch itself.
+            gate = getattr(self._store, "hold_gate", None)
+            managed = gate.managed_paths() if gate is not None else {}
+
             # Two kinds of observed state are newer than the scan and must win:
             # 1. changes committed after the scan started (concurrent drift);
             # 2. the store's current entries for paths the scan reports as older
@@ -101,6 +109,17 @@ class Reconciler:
             #    before an event was processed).
             overlay = self._read_changes_after(scan_start_seq)
             effective = self._build_effective_state(scanned, overlay)
+            if managed:
+                overlay_paths = {change.path for change in overlay}
+                current = self._store.current_entries()
+                for path in managed:
+                    if path in overlay_paths:
+                        continue
+                    entry = current.get(path)
+                    if entry is not None:
+                        effective[path] = entry
+                    else:
+                        effective.pop(path, None)
 
             drift = bool(overlay)
             appended = self._store.reconcile(effective)

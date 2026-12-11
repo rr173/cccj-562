@@ -70,6 +70,14 @@ class _StoreEventHandler(FileSystemEventHandler):
             watcher.request_reconcile()
             return
 
+        # Paths inside an in-flight batch withhold/return are owned by the
+        # batch saga: its single terminal transaction publishes the canonical
+        # all-or-nothing transition, so the self-induced renames must not be
+        # recorded as per-path watch changes that could expose a partial batch.
+        if self._event_is_gated(event):
+            logger.debug("suppressing observer event for batch-managed path: %r", event)
+            return
+
         root = watcher.root
         try:
             if event.event_type == EVENT_TYPE_MOVED:
@@ -121,6 +129,21 @@ class _StoreEventHandler(FileSystemEventHandler):
             # Races with deletion are expected; anything else is logged rather
             # than killing the observer dispatch thread.
             logger.warning("failed to persist event %r: %s", event, exc)
+
+    def _event_is_gated(self, event: FileSystemEvent) -> bool:
+        """Whether any in-root path of *event* is batch-managed right now."""
+        gate = getattr(self._watcher.store, "hold_gate", None)
+        if gate is None:
+            return False
+        root = self._watcher.root
+        candidates: list[str] = []
+        try:
+            candidates.append(normalize_relative_path(root, event.src_path))
+            if event.event_type == EVENT_TYPE_MOVED and getattr(event, "dest_path", None):
+                candidates.append(normalize_relative_path(root, event.dest_path))
+        except (OSError, ValueError):
+            return False
+        return any(gate.is_managed(path) for path in candidates if path != ".")
 
 
 class PersistentDirectoryWatcher:

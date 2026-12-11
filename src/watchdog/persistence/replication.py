@@ -186,6 +186,46 @@ class IndexHttpClient:
     def get_request(self, request_id: str) -> dict[str, Any]:
         return self._request("GET", f"/v1/requests/{_quote(request_id)}")
 
+    # ------------------------------------------------------------- batch hold/return
+
+    def withhold_batch(self, paths: list[str] | tuple[str, ...], request_id: str) -> dict[str, Any]:
+        """Withhold a batch of relative files under *request_id*."""
+        return self._request(
+            "POST",
+            "/v1/batch-holds",
+            {"request_id": request_id, "paths": list(paths)},
+        )
+
+    # Aliases matching the domain vocabulary.
+    hold_batch = withhold_batch
+    withhold_files = withhold_batch
+    hold_files = withhold_batch
+    withdraw_batch = withhold_batch
+
+    def return_batch_hold(self, batch_id: int | str, request_id: str) -> dict[str, Any]:
+        """Return a held batch using a fresh *request_id*."""
+        return self._request(
+            "POST",
+            f"/v1/batch-holds/{_quote(str(batch_id))}/return",
+            {"request_id": request_id},
+        )
+
+    return_hold_batch = return_batch_hold
+    restore_batch = return_batch_hold
+    return_batch = return_batch_hold
+    return_files = return_batch_hold
+
+    def get_batch_hold(self, batch_id: int | str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/batch-holds/{_quote(str(batch_id))}")
+
+    get_hold_status = get_batch_hold
+
+    def list_batch_holds(self) -> list[dict[str, Any]]:
+        return self._request("GET", "/v1/batch-holds")
+
+    def get_hold_request(self, request_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/v1/hold-requests/{_quote(request_id)}")
+
     def current_entries(self) -> dict[str, Any]:
         return self._request("GET", "/v1/entries")
 

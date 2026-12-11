@@ -256,3 +256,80 @@ Over the index HTTP API the same workflow is available as
 missing results and conflicting verdicts map to non-retryable ``409``
 responses; unknown batches and reports are ``404``.
 
+Batch withhold and return
+-------------------------
+
+When a duty operator finds a batch of imported files that must be pulled out of
+the monitored directory for review and later put back in place, the
+:class:`~watchdog.persistence.batch_hold.BatchHoldController` (reachable as
+``store.batch_hold`` and through ``IndexService.batch_holds``) provides the
+batch entry point. A withhold request takes a set of relative paths of regular
+files inside the index root and a caller request number; on success the files
+are renamed into a service-private hold area on the *same local filesystem*
+(default: a hidden sibling of the indexed root, outside every watched
+directory) and the returned integer ``batch_id`` resolves the original paths,
+per-file attributes/progress and the ``held`` status:
+
+.. code-block:: python
+
+    from watchdog.persistence import BatchHoldController, SnapshotStore
+
+    store = SnapshotStore("/var/lib/index/state.db", "/srv/tree")
+    holds = BatchHoldController(store)
+
+    batch = holds.withhold(["imports/one.csv", "imports/two.csv"], "hold-request-7")
+    print(batch.batch_id, batch.status, batch.paths)   # 1 held [...]
+    info = holds.get_batch(batch.batch_id)             # original paths + status
+    verdict = holds.get_request("hold-request-7")      # the request's final verdict
+
+    # Review ... then put the whole batch back at its original paths.
+    returned = holds.return_batch(batch.batch_id, "return-request-9")
+    assert returned.status == "returned"
+
+A return uses the batch id and a *new* request number and renames every file
+back with ``renameat2(RENAME_NOREPLACE)``, so an occupied target is never
+overwritten. If any original path is occupied (or a parent component is blocked
+by a non-directory), :class:`~watchdog.persistence.batch_hold.BatchReturnConflict`
+carries one :class:`~watchdog.persistence.batch_hold.PathConflict` per blocking
+path; the occupying files and the held batch (contents and status) are left
+untouched. Repeating the same request number returns the original result: the
+request id is bound to its operation and a canonical fingerprint of its
+parameters, so reusing it with different paths or a different batch raises
+:class:`~watchdog.persistence.batch_hold.BatchHoldConflict`.
+
+View atomicity and crash recovery
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Moving several files is not one filesystem operation, so the protocol makes a
+single SQLite transaction the linearization point for directory views. The
+request, batch and per-file intent rows are committed *before* the moves; each
+move is recorded as durable per-item progress; and only after every move
+succeeds does one transaction append the whole batch's changes (all deletions
+for a withhold, all creations for a return) and flip the batch/request to its
+terminal state. The live watchdog handler and the reconciler suppress/re-anchor
+paths marked in the store's :class:`~watchdog.persistence.store.HoldGate` while a
+transition is in flight, so self-induced renames cannot become interleaved
+per-path changes. Consequently a fixed view created during a withhold or return
+sees all pending paths jointly in the pre-operation or post-operation state,
+while views opened earlier keep their immutable snapshot manifest; changes at
+other paths remain visible as usual, including under observer activity,
+garbage collection, WAL checkpoints and VACUUM.
+
+A process killed after some moves leaves a resumable saga: SQLite's WAL atomic
+commit ignores a torn tail, and constructing the controller (or starting
+``IndexService``) runs
+:meth:`~watchdog.persistence.batch_hold.BatchHoldController.recover`, which
+completes every unfinished withhold/return forward using the per-item progress
+and device/inode markers. Committed verdicts survive restart and replay
+identically (``duplicated=True``); the request result, the working directory,
+the returnable file contents and freshly opened views always agree.
+
+The same operations are exposed over HTTP at ``POST /v1/batch-holds``
+(``{"request_id": ..., "paths": [...]}``),
+``GET /v1/batch-holds/{id}``, ``POST /v1/batch-holds/{id}/return``
+(``{"request_id": ...}``) and ``GET /v1/hold-requests/{request_id}``; conflicts
+map to ``409 batch_return_conflict`` with the conflict list, unknown batches to
+``404`` and malformed paths to ``400``. The
+:class:`~watchdog.persistence.replication.IndexHttpClient` helpers are
+``withhold_batch``, ``get_batch_hold``, ``return_batch_hold`` and
+``get_hold_request``.

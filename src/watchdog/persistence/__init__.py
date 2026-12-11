@@ -32,10 +32,14 @@ The storage guarantees are:
 
 from __future__ import annotations
 
+from watchdog.persistence.cluster import SwitchController, SwitchOutcome
 from watchdog.persistence.reconcile import Reconciler, ReconcileResult
+from watchdog.persistence.replication import IndexHttpClient, Replicator
 from watchdog.persistence.scanner import DirEntry, scan_tree
+from watchdog.persistence.service import IndexService
 from watchdog.persistence.store import (
     ChangeRecord,
+    RequestWriteResult,
     SnapshotInfo,
     SnapshotStore,
     ViewHandle,
@@ -46,11 +50,17 @@ from watchdog.persistence.watcher import PersistentDirectoryWatcher
 __all__ = [
     "ChangeRecord",
     "DirEntry",
+    "IndexHttpClient",
+    "IndexService",
     "PersistentDirectoryWatcher",
     "ReconcileResult",
     "Reconciler",
+    "Replicator",
+    "RequestWriteResult",
     "SnapshotInfo",
     "SnapshotStore",
+    "SwitchController",
+    "SwitchOutcome",
     "ViewHandle",
     "ViewInfo",
     "scan_tree",

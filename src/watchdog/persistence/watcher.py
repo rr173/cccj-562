@@ -31,7 +31,7 @@ from watchdog.events import (
     EVENT_TYPE_MOVED,
     FileSystemEventHandler,
 )
-from watchdog.persistence.reconcile import ReconcileResult, Reconciler
+from watchdog.persistence.reconcile import Reconciler, ReconcileResult
 from watchdog.persistence.scanner import DirEntry, normalize_relative_path, scan_tree
 from watchdog.persistence.store import (
     OP_CREATED,
@@ -39,6 +39,7 @@ from watchdog.persistence.store import (
     OP_MODIFIED,
     SOURCE_WATCH,
     ChangeRecord,
+    NodeFenced,
     PersistenceError,
     SnapshotStore,
     ViewHandle,
@@ -57,8 +58,14 @@ class _StoreEventHandler(FileSystemEventHandler):
     def __init__(self, watcher: PersistentDirectoryWatcher) -> None:
         self._watcher = watcher
 
-    def on_any_event(self, event: FileSystemEvent) -> None:  # noqa: C901 - explicit mapping
+    def on_any_event(self, event: FileSystemEvent) -> None:
         watcher = self._watcher
+        # A standby instance runs its observer (so its local mount is live) but
+        # must not commit observed events: only the active instance's logical
+        # stream is replicated. At promotion the gate opens and a reconcile
+        # closes any gap from the cut-over window.
+        if not watcher.ingest_enabled:
+            return
         if event.event_type == EVENT_TYPE_EVENTS_LOST:
             watcher.request_reconcile()
             return
@@ -103,6 +110,11 @@ class _StoreEventHandler(FileSystemEventHandler):
                 # closed/open/attrib events carry no state the directory view
                 # records; attrib changes that affect mtime arrive as modified.
                 return
+        except NodeFenced:
+            # The node was fenced mid-event (switch cut-over). The event is
+            # intentionally not committed here; the new active instance runs a
+            # reconcile after promotion and converges the tree.
+            logger.debug("event %r dropped: instance is write-fenced", event)
         except PersistenceError:
             raise
         except OSError as exc:
@@ -129,17 +141,33 @@ class PersistentDirectoryWatcher:
     def __init__(
         self,
         root: str,
-        db_path: str,
+        db_path: str | None = None,
         *,
+        store: SnapshotStore | None = None,
         observer: BaseObserver | None = None,
         bootstrap: bool = True,
         maintenance_interval: float | None = 30.0,
         vacuum_wal_bytes: int = 4 * 1024 * 1024,
+        ingest_enabled: bool = True,
+        logical_root_id: str | None = None,
+        node_id: str | None = None,
     ) -> None:
         self.root = os.path.abspath(root)
         if not os.path.isdir(self.root):
             raise FileNotFoundError(self.root)
-        self.store = SnapshotStore(db_path, self.root)
+        if store is not None:
+            self.store = store
+            db_path = store.db_path
+        else:
+            if db_path is None:
+                raise PersistenceError("either db_path or an injected store is required")
+            self.store = SnapshotStore(
+                db_path,
+                self.root,
+                logical_root_id=logical_root_id,
+                node_id=node_id,
+            )
+        self._db_path = db_path
         if observer is None:
             from watchdog.observers import Observer
 
@@ -148,6 +176,9 @@ class PersistentDirectoryWatcher:
         self._handler = _StoreEventHandler(self)
         self._watch = None
         self._bootstrap = bootstrap
+        # When False the observer keeps running but its events are not committed
+        # (standby role before promotion).
+        self._ingest_enabled = bool(ingest_enabled)
 
         self._reconcile_lock = threading.Lock()
         self._reconcile_requested = threading.Event()
@@ -160,6 +191,15 @@ class PersistentDirectoryWatcher:
         self._maintenance_thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ lifecycle
+
+    @property
+    def ingest_enabled(self) -> bool:
+        """Whether observed filesystem events are committed to the store."""
+        return self._ingest_enabled
+
+    @ingest_enabled.setter
+    def ingest_enabled(self, value: bool) -> None:
+        self._ingest_enabled = bool(value)
 
     def start(self) -> None:
         """Start watching, bootstrapping state from a scan when the DB is empty."""

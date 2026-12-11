@@ -41,16 +41,19 @@ acknowledgement of all live views. A slow consumer's unacknowledged changes
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from watchdog.persistence.scanner import DirEntry, TYPE_FILE
+from watchdog.persistence.scanner import TYPE_FILE, DirEntry
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -63,11 +66,18 @@ OP_DELETED = "deleted"
 #: Origin markers stored on each change row.
 SOURCE_WATCH = "watch"
 SOURCE_RECONCILE = "reconcile"
+#: Origin for changes submitted through an idempotent caller request.
+SOURCE_REQUEST = "request"
 
 #: Prefix for snapshots that back named views.
 _VIEW_SNAPSHOT_PREFIX = "__view__:"
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
+
+#: Cluster roles persisted in ``meta['cluster_role']``.
+ROLE_ACTIVE = "active"
+ROLE_STANDBY = "standby"
+ROLE_RETIRED = "retired"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
@@ -116,6 +126,31 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Gapless global commit log used by logical replication. Exactly one row is
+-- written in the same transaction as every replicated local commit (change
+-- batch, snapshot, view lifecycle, acknowledgement or idempotent request).
+-- Its ``position`` is the durable commit position handed to a standby.
+CREATE TABLE IF NOT EXISTS replication_journal (
+    position   INTEGER PRIMARY KEY,
+    kind       TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+-- Caller request ids with their committed verdict. The primary records the
+-- result of every request-id write atomically with its change; a standby
+-- applies the same rows, so a retried or queried request resolves identically
+-- after a switch and can never take effect twice.
+CREATE TABLE IF NOT EXISTS committed_requests (
+    request_id  TEXT PRIMARY KEY,
+    operation   TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    seq         INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    position    INTEGER NOT NULL,
+    created_at  REAL NOT NULL
+);
 """
 
 
@@ -133,6 +168,32 @@ class SnapshotNotFound(PersistenceError, KeyError):
 
 class InvalidAcknowledgement(PersistenceError):
     """Raised when an acknowledgement sequence is not monotonic."""
+
+
+class LogicalIdentityMismatch(PersistenceError):
+    """Raised when two instances claim different logical-root identities.
+
+    A logical directory tree keeps one identity (a stable UUID) even when its
+    local mount path differs between containers. Two databases that replicate
+    the same tree must agree on that identity.
+    """
+
+
+class ReplicationGap(PersistenceError):
+    """Raised when a replication stream skips a commit position."""
+
+
+class ReplicationDivergence(PersistenceError):
+    """Raised when a replicated row disagrees with the same local identity."""
+
+
+class NodeFenced(PersistenceError):
+    """Raised when a node has been fenced out of accepting new commits.
+
+    After a switch commit the old active instance persists a retired role and
+    sets a write fence. Any late write (including an observer event that raced
+    the fence) is rejected; callers must retry against the new active node.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +241,30 @@ class ViewInfo:
     snapshot_id: int
     ack_seq: int
     created_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class RequestWriteResult:
+    """Outcome of an idempotent caller-requested write.
+
+    :param request_id: Caller-supplied request identifier.
+    :param seq: Logical change sequence assigned to the request's change.
+    :param operation: The committed operation.
+    :param path: Relative path affected.
+    :param record: The canonical change record (``None`` only for a deletion
+        whose record is still reconstructed on read).
+    :param duplicated: ``True`` when this call resolved an already committed
+        request instead of applying it again.
+    :param position: Replication commit position of the request transaction.
+    """
+
+    request_id: str
+    seq: int
+    operation: str
+    path: str
+    record: ChangeRecord | None
+    duplicated: bool
+    position: int
 
 
 class ViewHandle:
@@ -286,11 +371,21 @@ class SnapshotStore:
         creation and verified on reopen.
     """
 
-    def __init__(self, db_path: str, root: str) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        root: str,
+        *,
+        logical_root_id: str | None = None,
+        node_id: str | None = None,
+    ) -> None:
         self.db_path = db_path
         self.root = os.path.abspath(root)
         self._lock = threading.RLock()
         self._closed = False
+        # In-memory write fence for switch-over. Once set, every ordinary write
+        # transaction is rejected even if a caller still holds a reference.
+        self._write_fenced = False
         self._conn = self._connect(db_path)
         with self._write_tx() as conn:
             conn.executescript(_SCHEMA)
@@ -301,7 +396,47 @@ class SnapshotStore:
                 )
             self._upsert_meta(conn, "root", self.root)
             self._upsert_meta(conn, "schema_version", _SCHEMA_VERSION)
+
+            # Logical root identity is independent of the local mount path.
+            # The same id is configured on every container of one logical tree
+            # and is carried by the replication stream.
+            stored_lid = conn.execute(
+                "SELECT value FROM meta WHERE key='logical_root_id'"
+            ).fetchone()
+            if stored_lid is None:
+                lid = logical_root_id or uuid.uuid4().hex
+                self._upsert_meta(conn, "logical_root_id", lid)
+            else:
+                lid = stored_lid[0]
+                if logical_root_id is not None and logical_root_id != lid:
+                    raise LogicalIdentityMismatch(
+                        f"logical root identity mismatch: database has {lid!r}, "
+                        f"requested {logical_root_id!r}"
+                    )
+            self._logical_root_id = lid
+
+            stored_nid = conn.execute("SELECT value FROM meta WHERE key='node_id'").fetchone()
+            if stored_nid is None:
+                nid = node_id or uuid.uuid4().hex
+                self._upsert_meta(conn, "node_id", nid)
+            else:
+                nid = stored_nid[0]
+                if node_id is not None and node_id != nid:
+                    raise LogicalIdentityMismatch(
+                        f"node identity mismatch: database has {nid!r}, requested {node_id!r}"
+                    )
+            self._node_id = nid
         self._recover()
+
+    @property
+    def logical_root_id(self) -> str:
+        """Stable identity of the logical directory tree this store belongs to."""
+        return self._logical_root_id
+
+    @property
+    def node_id(self) -> str:
+        """Stable identity of this SQLite instance (one container/process)."""
+        return self._node_id
 
     # ------------------------------------------------------------------ open/close
 
@@ -318,12 +453,20 @@ class SnapshotStore:
         return conn
 
     @contextmanager
-    def _write_tx(self) -> Iterator[sqlite3.Connection]:
-        """Serialize writers and commit one atomic batch."""
+    def _write_tx(self, *, allow_fence: bool = False) -> Iterator[sqlite3.Connection]:
+        """Serialize writers and commit one atomic batch.
+
+        Ordinary write transactions are rejected while the node is write-fenced
+        during a switch. The switch-commit transaction itself uses
+        ``allow_fence=True`` so the fence record and the final journal position
+        commit atomically.
+        """
         conn = self._conn
         with self._lock:
             if self._closed:
                 raise PersistenceError("store is closed")
+            if self._write_fenced and not allow_fence:
+                raise NodeFenced("this instance has been fenced after a switch; retry on the active instance")
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 yield conn
@@ -339,6 +482,98 @@ class SnapshotStore:
             if self._closed:
                 raise PersistenceError("store is closed")
             yield self._conn
+
+    # ------------------------------------------------------------------ meta / cluster
+
+    def get_meta(self, key: str, default: str | None = None) -> str | None:
+        """Read one durable ``meta`` value."""
+        with self._read_tx() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row is not None else default
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Upsert one durable ``meta`` value in its own transaction."""
+        with self._write_tx() as conn:
+            self._upsert_meta(conn, key, value)
+
+    def mark_write_fence(self) -> None:
+        """Block all subsequent ordinary writes on this store.
+
+        Called by the switch controller before the final switch commit. The
+        store lock is held while flipping the flag, so any transaction already
+        in progress is allowed to finish first; every later write sees the
+        fence.
+        """
+        with self._lock:
+            self._write_fenced = True
+
+    def is_write_fenced(self) -> bool:
+        """Whether ordinary writes are currently rejected."""
+        return self._write_fenced
+
+    def init_cluster_role(self, role: str, epoch: int = 0) -> str:
+        """Seed the cluster role on a fresh database and return the durable role.
+
+        The persisted role is authoritative across restarts (a promoted node
+        must come back as active and a retired primary must stay fenced); the
+        configured ``role`` only seeds a database that has never had one.
+        """
+        with self._write_tx() as conn:
+            current = conn.execute("SELECT value FROM meta WHERE key='cluster_role'").fetchone()
+            if current is None:
+                self._upsert_meta(conn, "cluster_role", role)
+                self._upsert_meta(conn, "cluster_epoch", str(epoch))
+                return role
+            return str(current[0])
+
+    def cluster_state(self) -> dict[str, Any]:
+        """Return durable cluster/fence metadata."""
+        with self._read_tx() as conn:
+            rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        return {
+            "role": rows.get("cluster_role", ROLE_ACTIVE),
+            "epoch": int(rows.get("cluster_epoch", "0") or "0"),
+            "switch_id": rows.get("active_switch_id"),
+            "last_switch_id": rows.get("last_switch_id"),
+            "last_switch_position": int(rows.get("last_switch_position", "0") or "0"),
+            "fenced": self._write_fenced or rows.get("cluster_role") == ROLE_RETIRED,
+        }
+
+    def commit_switch(self, switch_id: str, epoch: int) -> int:
+        """Atomically fence this node and append the final switch event.
+
+        The ``switch_commit`` journal event is the last replicated commit at
+        cut-over. Its position is the exact boundary: a standby that has
+        applied through this position holds every committed change of the old
+        active instance. Returns the journal position.
+        """
+        with self._write_tx(allow_fence=True) as conn:
+            position = self._append_journal_locked(
+                conn,
+                "switch_commit",
+                {"switch_id": switch_id, "epoch": epoch, "node_id": self._node_id},
+            )
+            self._upsert_meta(conn, "cluster_role", ROLE_RETIRED)
+            self._upsert_meta(conn, "cluster_epoch", str(epoch))
+            self._upsert_meta(conn, "last_switch_id", switch_id)
+            self._upsert_meta(conn, "last_switch_position", str(position))
+        self._write_fenced = True
+        return position
+
+    def promote_node(self, switch_id: str, epoch: int) -> int:
+        """Mark this replica as the new active instance after verified catch-up.
+
+        The caller (switch controller) must first verify that the replicated
+        position reaches the old node's switch-commit position.
+
+        :returns: The current journal end position of the promoted store.
+        """
+        with self._write_tx() as conn:
+            self._upsert_meta(conn, "cluster_role", ROLE_ACTIVE)
+            self._upsert_meta(conn, "cluster_epoch", str(epoch))
+            self._upsert_meta(conn, "active_switch_id", switch_id)
+        self._write_fenced = False
+        return self.journal_end()
 
     def close(self) -> None:
         """Flush and close the database connection."""
@@ -377,6 +612,81 @@ class SnapshotStore:
             (key, value),
         )
 
+    @staticmethod
+    def _advance_seq_hwm(conn: sqlite3.Connection, seq: int) -> None:
+        """Move the monotonic sequence allocator high-water forward."""
+        row = conn.execute("SELECT value FROM meta WHERE key='change_seq_hwm'").fetchone()
+        current = int(row[0]) if row is not None else 0
+        if int(seq) > current:
+            SnapshotStore._upsert_meta(conn, "change_seq_hwm", str(int(seq)))
+
+    @staticmethod
+    def _append_journal_locked(
+        conn: sqlite3.Connection,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        now: float | None = None,
+        position: int | None = None,
+    ) -> int:
+        """Append one gapless replication journal row inside an open tx.
+
+        The journal row commits atomically with the business data that produced
+        it, so a crash can never leave a committed change without its
+        replication event or an event without its change.
+        """
+        timestamp = time.time() if now is None else now
+        if position is None:
+            position = int(
+                conn.execute("SELECT COALESCE(MAX(position), 0) FROM replication_journal").fetchone()[0]
+            ) + 1
+        conn.execute(
+            "INSERT INTO replication_journal(position, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+            (position, kind, json.dumps(payload, separators=(",", ":"), sort_keys=True), timestamp),
+        )
+        return position
+
+    def journal_end(self) -> int:
+        """Highest committed replication position (``0`` for a fresh log)."""
+        with self._read_tx() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(position), 0) FROM replication_journal").fetchone()
+        return int(row[0])
+
+    def journal_events_after(
+        self, after: int, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """Return journal events with ``position > after`` in order.
+
+        Payloads are decoded JSON objects. Used by the primary replication
+        endpoint.
+        """
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT position, kind, payload, created_at FROM replication_journal "
+                "WHERE position > ? ORDER BY position LIMIT ?",
+                (after, limit),
+            ).fetchall()
+        events: list[dict[str, Any]] = []
+        for position, kind, payload, created_at in rows:
+            events.append(
+                {
+                    "position": int(position),
+                    "kind": kind,
+                    "payload": json.loads(payload),
+                    "created_at": float(created_at),
+                }
+            )
+        return events
+
+    def applied_position(self) -> int:
+        """Replication position already applied by this (replica) store."""
+        value = self.get_meta("repl_applied_position")
+        return int(value or "0")
+
+    def is_bootstrapped(self) -> bool:
+        """Whether this replica has received its initial full dump."""
+        return self.get_meta("repl_bootstrapped") == "1"
+
     def _recover(self) -> None:
         """Validate on-disk state and self-heal derived tables.
 
@@ -384,10 +694,15 @@ class SnapshotStore:
         defends against a partially written status page or external corruption:
 
         * ``PRAGMA integrity_check`` must report ``ok``;
-        * sequence numbers must be gapless;
-        * ``entries`` must reflect every committed change. If its high-water
-          mark disagrees with the log, the table is rebuilt by replaying the
-          append-only log inside one transaction.
+        * retained sequence numbers must be a contiguous suffix: garbage
+          collection may have reclaimed a prefix up to
+          ``changes_reclaimed_through``, but no hole may remain inside the
+          retained log;
+        * ``entries`` is maintained transactionally with every change and is
+          authoritative. It is rebuilt from the retained log only when its
+          watermark lags the log (the torn-derived-table case); reclamation
+          that makes the log shorter than ``entries_seq`` is normal and must
+          not wipe the current state.
         """
         with self._write_tx() as conn:
             check = conn.execute("PRAGMA integrity_check").fetchone()
@@ -396,13 +711,23 @@ class SnapshotStore:
 
             rows = conn.execute("SELECT seq FROM changes ORDER BY seq").fetchall()
             seqs = [row[0] for row in rows]
-            if seqs != list(range(1, len(seqs) + 1)):
-                raise PersistenceError("change log has non-contiguous sequence numbers")
+            reclaimed_row = conn.execute(
+                "SELECT value FROM meta WHERE key='changes_reclaimed_through'"
+            ).fetchone()
+            reclaimed_through = int(reclaimed_row[0]) if reclaimed_row else 0
+            if seqs:
+                expected_start = reclaimed_through + 1
+                expected = list(range(expected_start, expected_start + len(seqs)))
+                if seqs != expected:
+                    raise PersistenceError(
+                        "change log is not a contiguous suffix after reclamation "
+                        f"floor {reclaimed_through}: expected {expected[:3]}..., got {seqs[:3]}..."
+                    )
 
             watermark_row = conn.execute("SELECT value FROM meta WHERE key='entries_seq'").fetchone()
             entries_watermark = int(watermark_row[0]) if watermark_row else 0
             log_watermark = seqs[-1] if seqs else 0
-            if entries_watermark != log_watermark:
+            if entries_watermark < log_watermark:
                 self._rebuild_entries(conn)
                 self._upsert_meta(conn, "entries_seq", str(log_watermark))
 
@@ -487,6 +812,32 @@ class SnapshotStore:
                 "SELECT snapshot_id, name, baseline_seq, created_at FROM snapshots WHERE snapshot_id=?",
                 (snapshot_id,),
             ).fetchone()
+            entry_rows = conn.execute(
+                "SELECT path, entry_type, size, mtime_ns FROM snapshot_entries WHERE snapshot_id=? "
+                "ORDER BY path",
+                (snapshot_id,),
+            ).fetchall()
+            self._append_journal_locked(
+                conn,
+                "snapshot",
+                {
+                    "snapshot": {
+                        "snapshot_id": int(row[0]),
+                        "name": row[1],
+                        "baseline_seq": int(row[2]),
+                        "created_at": float(row[3]),
+                    },
+                    "entries": [
+                        {
+                            "path": er[0],
+                            "entry_type": er[1],
+                            "size": int(er[2]),
+                            "mtime_ns": int(er[3]),
+                        }
+                        for er in entry_rows
+                    ],
+                },
+            )
         return SnapshotInfo(*row)
 
     def list_snapshots(self) -> list[SnapshotInfo]:
@@ -558,6 +909,43 @@ class SnapshotStore:
                 "SELECT view_id, name, snapshot_id, ack_seq, created_at FROM views WHERE name=?",
                 (name,),
             ).fetchone()
+            snap_row = conn.execute(
+                "SELECT snapshot_id, name, baseline_seq, created_at FROM snapshots WHERE snapshot_id=?",
+                (snapshot_id,),
+            ).fetchone()
+            snap_entries = conn.execute(
+                "SELECT path, entry_type, size, mtime_ns FROM snapshot_entries WHERE snapshot_id=? "
+                "ORDER BY path",
+                (snapshot_id,),
+            ).fetchall()
+            self._append_journal_locked(
+                conn,
+                "view_create",
+                {
+                    "view": {
+                        "view_id": int(view_row[0]),
+                        "name": view_row[1],
+                        "snapshot_id": int(view_row[2]),
+                        "ack_seq": int(view_row[3]),
+                        "created_at": float(view_row[4]),
+                    },
+                    "snapshot": {
+                        "snapshot_id": int(snap_row[0]),
+                        "name": snap_row[1],
+                        "baseline_seq": int(snap_row[2]),
+                        "created_at": float(snap_row[3]),
+                    },
+                    "entries": [
+                        {
+                            "path": er[0],
+                            "entry_type": er[1],
+                            "size": int(er[2]),
+                            "mtime_ns": int(er[3]),
+                        }
+                        for er in snap_entries
+                    ],
+                },
+            )
         return ViewHandle(self, ViewInfo(*view_row))
 
     def open_view(self, name: str) -> ViewHandle:
@@ -594,6 +982,7 @@ class SnapshotStore:
             cur = conn.execute("DELETE FROM views WHERE name=?", (name,))
             if cur.rowcount == 0:
                 raise ViewNotFound(name)
+            self._append_journal_locked(conn, "view_release", {"name": name})
 
     # ------------------------------------------------------------------ change log
 
@@ -625,44 +1014,146 @@ class SnapshotStore:
         """Append a batch of changes as a single atomic transaction.
 
         Each item is ``(operation, path, entry, source, delete_entry_type)``.
-        Either the whole batch is visible after commit or none of it is.
+        Either the whole batch is visible after commit or none of it is. The
+        batch is also recorded as one replication journal event, so a standby
+        can apply the exact same gapless logical sequence.
         """
         items = list(batch)
         if not items:
             return self.high_watermark()
         now = time.time()
         with self._write_tx() as conn:
-            next_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
-            for operation, path, entry, source, delete_type in items:
-                next_seq += 1
-                if operation == OP_DELETED:
-                    etype = delete_type
-                    if etype is None:
-                        row = conn.execute("SELECT entry_type FROM entries WHERE path=?", (path,)).fetchone()
-                        etype = row[0] if row else TYPE_FILE
-                    conn.execute("DELETE FROM entries WHERE path=?", (path,))
-                    conn.execute(
-                        "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
-                        "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
-                        (next_seq, operation, path, etype, source, now),
-                    )
-                else:
-                    if entry is None:
-                        raise PersistenceError(f"{operation} change for {path!r} requires an entry")
-                    conn.execute(
-                        "INSERT INTO entries(path, entry_type, size, mtime_ns) VALUES (?, ?, ?, ?) "
-                        "ON CONFLICT(path) DO UPDATE SET "
-                        "entry_type=excluded.entry_type, size=excluded.size, mtime_ns=excluded.mtime_ns",
-                        (path, entry.entry_type, entry.size, entry.mtime_ns),
-                    )
-                    conn.execute(
-                        "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (next_seq, operation, path, entry.entry_type, entry.size, entry.mtime_ns, source, now),
-                    )
-            self._upsert_meta(conn, "entries_seq", str(next_seq))
-            watermark = next_seq
+            rows = self._append_batch_locked(conn, items, now)
+            self._upsert_meta(conn, "entries_seq", str(rows[-1]["seq"]))
+            self._append_journal_locked(conn, "changes", {"rows": rows}, now=now)
+            watermark = rows[-1]["seq"]
         return watermark
+
+    def _append_batch_locked(
+        self,
+        conn: sqlite3.Connection,
+        items: list[tuple[str, str, DirEntry | None, str, str | None]],
+        now: float,
+    ) -> list[dict[str, Any]]:
+        """Assign consecutive sequences and write change + state rows.
+
+        Must run inside an open write transaction. Returns the canonical
+        serialized change rows (which double as replication payload).
+        """
+        # Sequence numbers are the global logical sequence identity and must
+        # never restart at 1 after garbage collection reclaimed the prefix.
+        # The durable ``change_seq_hwm`` therefore outlives reclamation.
+        table_max = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
+        hwm_row = conn.execute("SELECT value FROM meta WHERE key='change_seq_hwm'").fetchone()
+        meta_hwm = int(hwm_row[0]) if hwm_row is not None else 0
+        next_seq = max(table_max, meta_hwm)
+        rows: list[dict[str, Any]] = []
+        for operation, path, entry, source, delete_type in items:
+            next_seq += 1
+            if operation == OP_DELETED:
+                etype = delete_type
+                if etype is None:
+                    row = conn.execute("SELECT entry_type FROM entries WHERE path=?", (path,)).fetchone()
+                    etype = row[0] if row else TYPE_FILE
+                conn.execute("DELETE FROM entries WHERE path=?", (path,))
+                conn.execute(
+                    "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
+                    "VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
+                    (next_seq, operation, path, etype, source, now),
+                )
+                rows.append(
+                    {
+                        "seq": next_seq,
+                        "operation": operation,
+                        "path": path,
+                        "entry_type": etype,
+                        "size": None,
+                        "mtime_ns": None,
+                        "source": source,
+                        "created_at": now,
+                    }
+                )
+            else:
+                if entry is None:
+                    raise PersistenceError(f"{operation} change for {path!r} requires an entry")
+                conn.execute(
+                    "INSERT INTO entries(path, entry_type, size, mtime_ns) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET "
+                    "entry_type=excluded.entry_type, size=excluded.size, mtime_ns=excluded.mtime_ns",
+                    (path, entry.entry_type, entry.size, entry.mtime_ns),
+                )
+                conn.execute(
+                    "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        next_seq,
+                        operation,
+                        path,
+                        entry.entry_type,
+                        entry.size,
+                        entry.mtime_ns,
+                        source,
+                        now,
+                    ),
+                )
+                rows.append(
+                    {
+                        "seq": next_seq,
+                        "operation": operation,
+                        "path": path,
+                        "entry_type": entry.entry_type,
+                        "size": int(entry.size),
+                        "mtime_ns": int(entry.mtime_ns),
+                        "source": source,
+                        "created_at": now,
+                    }
+                )
+        self._upsert_meta(conn, "change_seq_hwm", str(next_seq))
+        return rows
+
+    @staticmethod
+    def _apply_change_row_locked(conn: sqlite3.Connection, row: Mapping[str, Any]) -> None:
+        """Insert one replicated change with its original logical sequence.
+
+        Re-applying an already applied row is a no-op when the content matches;
+        a conflicting row means the two instances diverged and must fail loud.
+        """
+        seq = int(row["seq"])
+        existing = conn.execute(
+            "SELECT operation, path, entry_type, size, mtime_ns, source, created_at "
+            "FROM changes WHERE seq=?",
+            (seq,),
+        ).fetchone()
+        values = (
+            row["operation"],
+            row["path"],
+            row.get("entry_type"),
+            row.get("size"),
+            row.get("mtime_ns"),
+            row.get("source", SOURCE_WATCH),
+            float(row.get("created_at") or time.time()),
+        )
+        if existing is not None:
+            if tuple(existing) != values:
+                raise ReplicationDivergence(
+                    f"change seq {seq} already exists with different content: "
+                    f"local={tuple(existing)!r} replicated={values!r}"
+                )
+            return
+        conn.execute(
+            "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (seq, *values),
+        )
+        if row["operation"] == OP_DELETED:
+            conn.execute("DELETE FROM entries WHERE path=?", (row["path"],))
+        else:
+            conn.execute(
+                "INSERT INTO entries(path, entry_type, size, mtime_ns) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET "
+                "entry_type=excluded.entry_type, size=excluded.size, mtime_ns=excluded.mtime_ns",
+                (row["path"], row["entry_type"], int(row["size"]), int(row["mtime_ns"])),
+            )
 
     def reconcile(
         self,
@@ -773,7 +1264,544 @@ class SnapshotStore:
                 raise InvalidAcknowledgement(
                     f"ack sequence moved backwards: {seq} < {row[0]} for view {name!r}"
                 )
+            if seq == row[0]:
+                # Idempotent replay of the same acknowledgement: no new commit
+                # position and no replication event.
+                return
             conn.execute("UPDATE views SET ack_seq=? WHERE name=?", (seq, name))
+            self._append_journal_locked(conn, "view_ack", {"name": name, "ack_seq": seq})
+
+    # ------------------------------------------------------------------ request ids / replication
+
+    def submit_request_write(
+        self,
+        request_id: str,
+        operation: str,
+        path: str,
+        entry: DirEntry | None = None,
+        *,
+        source: str = SOURCE_REQUEST,
+        entry_type: str | None = None,
+    ) -> RequestWriteResult:
+        """Commit a caller-numbered write exactly once.
+
+        The request id is the idempotency key. If the same *request_id* was
+        already committed (including by a previous attempt whose acknowledgement
+        was lost), the stored verdict is returned without applying the change
+        again. A new request appends its change, records the verdict in
+        ``committed_requests`` and writes one ``request_write`` journal event,
+        all in a single transaction.
+        """
+        if not request_id or not isinstance(request_id, str):
+            raise PersistenceError("request_id must be a non-empty string")
+        now = time.time()
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT result_json, seq, position FROM committed_requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if existing is not None:
+                verdict = json.loads(existing[0])
+                record = _row_to_record(
+                    (
+                        int(verdict["seq"]),
+                        verdict["operation"],
+                        verdict["path"],
+                        (verdict.get("entry") or {}).get("entry_type")
+                        if verdict.get("entry")
+                        else (entry_type or (TYPE_FILE if operation == OP_DELETED else None)),
+                        (verdict.get("entry") or {}).get("size") if verdict.get("entry") else None,
+                        (verdict.get("entry") or {}).get("mtime_ns") if verdict.get("entry") else None,
+                        verdict.get("source", source),
+                    )
+                )
+                return RequestWriteResult(
+                    request_id=request_id,
+                    seq=int(existing[1]),
+                    operation=verdict["operation"],
+                    path=verdict["path"],
+                    record=record,
+                    duplicated=True,
+                    position=int(existing[2]),
+                )
+
+            rows = self._append_batch_locked(
+                conn,
+                [(operation, path, entry, source, entry_type)],
+                now,
+            )
+            row = rows[0]
+            position = self._append_journal_locked(
+                conn,
+                "request_write",
+                {"request_id": request_id, "rows": rows},
+                now=now,
+            )
+            verdict = {
+                "request_id": request_id,
+                "seq": row["seq"],
+                "operation": operation,
+                "path": path,
+                "source": source,
+                "entry": (
+                    None
+                    if operation == OP_DELETED or entry is None
+                    else {
+                        "path": entry.path,
+                        "entry_type": entry.entry_type,
+                        "size": entry.size,
+                        "mtime_ns": entry.mtime_ns,
+                    }
+                ),
+            }
+            conn.execute(
+                "INSERT INTO committed_requests(request_id, operation, path, seq, result_json, position, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    request_id,
+                    operation,
+                    path,
+                    row["seq"],
+                    json.dumps(verdict, separators=(",", ":"), sort_keys=True),
+                    position,
+                    now,
+                ),
+            )
+            self._upsert_meta(conn, "entries_seq", str(row["seq"]))
+        record = _row_to_record(
+            (
+                row["seq"],
+                row["operation"],
+                row["path"],
+                row["entry_type"],
+                row["size"],
+                row["mtime_ns"],
+                row["source"],
+            )
+        )
+        return RequestWriteResult(
+            request_id=request_id,
+            seq=row["seq"],
+            operation=operation,
+            path=path,
+            record=record,
+            duplicated=False,
+            position=position,
+        )
+
+    def get_committed_request(self, request_id: str) -> dict[str, Any] | None:
+        """Return the stored verdict for a request id, or ``None`` if unknown."""
+        with self._read_tx() as conn:
+            row = conn.execute(
+                "SELECT result_json, position, created_at FROM committed_requests WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        verdict = json.loads(row[0])
+        verdict["position"] = int(row[1])
+        verdict["created_at"] = float(row[2])
+        return verdict
+
+    def list_committed_requests(self) -> list[dict[str, Any]]:
+        """Return all committed request verdicts (audit/verification helper)."""
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT result_json, position, created_at FROM committed_requests ORDER BY rowid"
+            ).fetchall()
+        result = []
+        for result_json, position, created_at in rows:
+            verdict = json.loads(result_json)
+            verdict["position"] = int(position)
+            verdict["created_at"] = float(created_at)
+            result.append(verdict)
+        return result
+
+    # ------------------------------------------------------- replication apply
+
+    def bootstrap_dump(self) -> dict[str, Any]:
+        """Build a consistent full logical dump for a fresh standby.
+
+        The dump is taken inside one read transaction so every table and the
+        journal high-water mark describe the same committed point.
+        """
+        with self._lock:
+            if self._closed:
+                raise PersistenceError("store is closed")
+            conn = self._conn
+            try:
+                conn.execute("BEGIN")
+                journal_end = int(
+                    conn.execute("SELECT COALESCE(MAX(position), 0) FROM replication_journal").fetchone()[0]
+                )
+                meta = {
+                    key: value for key, value in conn.execute("SELECT key, value FROM meta").fetchall()
+                }
+                dump: dict[str, Any] = {
+                    "format": "watchdog-persistence-bootstrap/2",
+                    "logical_root_id": meta.get("logical_root_id", self._logical_root_id),
+                    "primary_node_id": meta.get("node_id", self._node_id),
+                    "journal_end": journal_end,
+                    "meta": meta,
+                    "entries": [list(r) for r in conn.execute(
+                        "SELECT path, entry_type, size, mtime_ns FROM entries ORDER BY path"
+                    ).fetchall()],
+                    "snapshots": [list(r) for r in conn.execute(
+                        "SELECT snapshot_id, name, baseline_seq, created_at FROM snapshots ORDER BY snapshot_id"
+                    ).fetchall()],
+                    "snapshot_entries": [list(r) for r in conn.execute(
+                        "SELECT snapshot_id, path, entry_type, size, mtime_ns "
+                        "FROM snapshot_entries ORDER BY snapshot_id, path"
+                    ).fetchall()],
+                    "views": [list(r) for r in conn.execute(
+                        "SELECT view_id, name, snapshot_id, ack_seq, created_at FROM views ORDER BY view_id"
+                    ).fetchall()],
+                    "changes": [list(r) for r in conn.execute(
+                        "SELECT seq, operation, path, entry_type, size, mtime_ns, source, created_at "
+                        "FROM changes ORDER BY seq"
+                    ).fetchall()],
+                    "requests": [list(r) for r in conn.execute(
+                        "SELECT request_id, operation, path, seq, result_json, position, created_at "
+                        "FROM committed_requests ORDER BY request_id"
+                    ).fetchall()],
+                    "journal": [list(r) for r in conn.execute(
+                        "SELECT position, kind, payload, created_at FROM replication_journal ORDER BY position"
+                    ).fetchall()],
+                }
+                conn.execute("ROLLBACK")
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        return dump
+
+    def apply_bootstrap(self, dump: Mapping[str, Any]) -> int:
+        """Load a primary bootstrap dump into a fresh replica, atomically.
+
+        All primary-assigned identities (change ``seq``, ``snapshot_id``,
+        ``view_id``, journal ``position`` and request ids) are preserved, so
+        the standby's sequence space is the same logical sequence space rather
+        than a second local numbering.
+
+        :returns: The journal position covered by the dump (the marker the
+            incremental stream resumes after).
+        """
+        dump_lid = str(dump.get("logical_root_id") or "")
+        if dump_lid and dump_lid != self._logical_root_id:
+            raise LogicalIdentityMismatch(
+                f"refusing bootstrap for logical root {dump_lid!r} into store identity {self._logical_root_id!r}"
+            )
+        with self._write_tx() as conn:
+            # A bootstrap is only valid for a replica that has not applied any
+            # stream yet. Wipe any partial contents so a retried bootstrap is
+            # also safe.
+            for table in (
+                "replication_journal",
+                "committed_requests",
+                "changes",
+                "snapshot_entries",
+                "snapshots",
+                "views",
+                "entries",
+            ):
+                conn.execute(f"DELETE FROM {table}")
+
+            conn.executemany(
+                "INSERT INTO entries(path, entry_type, size, mtime_ns) VALUES (?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("entries", [])],
+            )
+            conn.executemany(
+                "INSERT INTO snapshots(snapshot_id, name, baseline_seq, created_at) VALUES (?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("snapshots", [])],
+            )
+            conn.executemany(
+                "INSERT INTO snapshot_entries(snapshot_id, path, entry_type, size, mtime_ns) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("snapshot_entries", [])],
+            )
+            conn.executemany(
+                "INSERT INTO views(view_id, name, snapshot_id, ack_seq, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("views", [])],
+            )
+            for row in dump.get("changes", []):
+                seq, operation, path, entry_type, size, mtime_ns, source, created_at = tuple(row)
+                conn.execute(
+                    "INSERT INTO changes(seq, operation, path, entry_type, size, mtime_ns, source, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (seq, operation, path, entry_type, size, mtime_ns, source, created_at),
+                )
+                if operation != OP_DELETED:
+                    conn.execute(
+                        "INSERT INTO entries(path, entry_type, size, mtime_ns) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(path) DO UPDATE SET "
+                        "entry_type=excluded.entry_type, size=excluded.size, mtime_ns=excluded.mtime_ns",
+                        (path, entry_type, size, mtime_ns),
+                    )
+            conn.executemany(
+                "INSERT INTO committed_requests(request_id, operation, path, seq, result_json, position, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("requests", [])],
+            )
+            for position, kind, payload, created_at in dump.get("journal", []):
+                conn.execute(
+                    "INSERT INTO replication_journal(position, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+                    (int(position), kind, payload, created_at),
+                )
+
+            journal_end = int(dump.get("journal_end") or 0)
+            max_change = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
+            dump_meta = dump.get("meta") or {}
+            hwm = int(dump_meta.get("change_seq_hwm") or max_change)
+            reclaimed = int(dump_meta.get("changes_reclaimed_through") or 0)
+            self._upsert_meta(conn, "logical_root_id", self._logical_root_id)
+            self._upsert_meta(conn, "entries_seq", str(max_change))
+            self._upsert_meta(conn, "change_seq_hwm", str(max(hwm, max_change)))
+            self._upsert_meta(conn, "changes_reclaimed_through", str(reclaimed))
+            self._upsert_meta(conn, "repl_bootstrapped", "1")
+            self._upsert_meta(conn, "repl_applied_position", str(journal_end))
+        return journal_end
+
+    def apply_journal_event(
+        self,
+        position: int,
+        kind: str,
+        payload: Mapping[str, Any],
+        *,
+        created_at: float | None = None,
+    ) -> bool:
+        """Apply one replicated journal event idempotently.
+
+        The event's data, its journal row and the applied-position marker are
+        committed in one transaction, so a process kill at any point leaves
+        either the whole event applied with its marker or nothing. Re-applying
+        a position at or below the marker is a no-op.
+
+        :returns: ``True`` if the event was applied, ``False`` if it was
+            already applied.
+        """
+        position = int(position)
+        with self._write_tx() as conn:
+            marker_row = conn.execute(
+                "SELECT value FROM meta WHERE key='repl_applied_position'"
+            ).fetchone()
+            marker = int(marker_row[0]) if marker_row else 0
+            if position <= marker:
+                return False
+            if position != marker + 1:
+                raise ReplicationGap(
+                    f"replication stream gap: next expected position {marker + 1}, got {position}"
+                )
+            self._apply_event_locked(conn, kind, payload, position)
+            timestamp = time.time() if created_at is None else float(created_at)
+            conn.execute(
+                "INSERT OR IGNORE INTO replication_journal(position, kind, payload, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (position, kind, json.dumps(payload, separators=(",", ":"), sort_keys=True), timestamp),
+            )
+            self._upsert_meta(conn, "repl_applied_position", str(position))
+        return True
+
+    def apply_journal_events(self, events: list[Mapping[str, Any]]) -> int:
+        """Apply an ordered batch of journal events in a single transaction.
+
+        All events plus the final marker commit atomically. A crash mid-batch
+        rolls the whole batch back; the replicator re-fetches it and every
+        apply is idempotent, so nothing is duplicated or lost. Returns the
+        number of newly applied events.
+        """
+        if not events:
+            return 0
+        applied = 0
+        with self._write_tx() as conn:
+            marker_row = conn.execute(
+                "SELECT value FROM meta WHERE key='repl_applied_position'"
+            ).fetchone()
+            marker = int(marker_row[0]) if marker_row else 0
+            for event in events:
+                position = int(event["position"])
+                kind = str(event["kind"])
+                payload = event["payload"]
+                if position <= marker:
+                    continue
+                if position != marker + 1:
+                    raise ReplicationGap(
+                        f"replication stream gap: next expected position {marker + 1}, got {position}"
+                    )
+                self._apply_event_locked(conn, kind, payload, position)
+                timestamp = float(event.get("created_at") or time.time())
+                conn.execute(
+                    "INSERT OR IGNORE INTO replication_journal(position, kind, payload, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        position,
+                        kind,
+                        json.dumps(payload, separators=(",", ":"), sort_keys=True),
+                        timestamp,
+                    ),
+                )
+                marker = position
+                applied += 1
+            if applied:
+                self._upsert_meta(conn, "repl_applied_position", str(marker))
+        return applied
+
+    def _apply_event_locked(
+        self,
+        conn: sqlite3.Connection,
+        kind: str,
+        payload: Mapping[str, Any],
+        position: int,
+    ) -> None:
+        """Apply the business effect of one journal event inside a tx."""
+        if kind == "identity":
+            lid = str(payload.get("logical_root_id") or "")
+            if lid and lid != self._logical_root_id:
+                raise LogicalIdentityMismatch(
+                    f"replicated identity {lid!r} != local {self._logical_root_id!r}"
+                )
+            self._upsert_meta(conn, "logical_root_id", self._logical_root_id)
+            return
+
+        if kind == "changes":
+            for row in payload["rows"]:
+                self._apply_change_row_locked(conn, row)
+            max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
+            self._upsert_meta(conn, "entries_seq", str(max_seq))
+            self._advance_seq_hwm(conn, max_seq)
+            return
+
+        if kind == "request_write":
+            for row in payload["rows"]:
+                self._apply_change_row_locked(conn, row)
+            request_id = str(payload["request_id"])
+            row = payload["rows"][0]
+            verdict = {
+                "request_id": request_id,
+                "seq": int(row["seq"]),
+                "operation": row["operation"],
+                "path": row["path"],
+                "source": row.get("source", SOURCE_REQUEST),
+                "entry": (
+                    None
+                    if row["operation"] == OP_DELETED or row.get("entry_type") is None
+                    else {
+                        "path": row["path"],
+                        "entry_type": row["entry_type"],
+                        "size": row["size"],
+                        "mtime_ns": row["mtime_ns"],
+                    }
+                ),
+            }
+            conn.execute(
+                "INSERT INTO committed_requests(request_id, operation, path, seq, result_json, position, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(request_id) DO NOTHING",
+                (
+                    request_id,
+                    row["operation"],
+                    row["path"],
+                    int(row["seq"]),
+                    json.dumps(verdict, separators=(",", ":"), sort_keys=True),
+                    position,
+                    float(row.get("created_at") or time.time()),
+                ),
+            )
+            max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
+            self._upsert_meta(conn, "entries_seq", str(max_seq))
+            self._advance_seq_hwm(conn, max_seq)
+            return
+
+        if kind == "snapshot":
+            snap = payload["snapshot"]
+            conn.execute(
+                "INSERT INTO snapshots(snapshot_id, name, baseline_seq, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(snapshot_id) DO NOTHING",
+                (
+                    int(snap["snapshot_id"]),
+                    snap.get("name"),
+                    int(snap["baseline_seq"]),
+                    float(snap["created_at"]),
+                ),
+            )
+            for entry in payload.get("entries", []):
+                conn.execute(
+                    "INSERT OR IGNORE INTO snapshot_entries(snapshot_id, path, entry_type, size, mtime_ns) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        int(snap["snapshot_id"]),
+                        entry["path"],
+                        entry["entry_type"],
+                        int(entry["size"]),
+                        int(entry["mtime_ns"]),
+                    ),
+                )
+            return
+
+        if kind == "view_create":
+            snap = payload["snapshot"]
+            conn.execute(
+                "INSERT INTO snapshots(snapshot_id, name, baseline_seq, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(snapshot_id) DO NOTHING",
+                (
+                    int(snap["snapshot_id"]),
+                    snap.get("name"),
+                    int(snap["baseline_seq"]),
+                    float(snap["created_at"]),
+                ),
+            )
+            for entry in payload.get("entries", []):
+                conn.execute(
+                    "INSERT OR IGNORE INTO snapshot_entries(snapshot_id, path, entry_type, size, mtime_ns) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        int(snap["snapshot_id"]),
+                        entry["path"],
+                        entry["entry_type"],
+                        int(entry["size"]),
+                        int(entry["mtime_ns"]),
+                    ),
+                )
+            view = payload["view"]
+            conn.execute(
+                "INSERT INTO views(view_id, name, snapshot_id, ack_seq, created_at) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(view_id) DO UPDATE SET "
+                "name=excluded.name, snapshot_id=excluded.snapshot_id, "
+                "ack_seq=excluded.ack_seq, created_at=excluded.created_at",
+                (
+                    int(view["view_id"]),
+                    view["name"],
+                    int(view["snapshot_id"]),
+                    int(view.get("ack_seq", 0)),
+                    float(view["created_at"]),
+                ),
+            )
+            return
+
+        if kind == "view_ack":
+            conn.execute(
+                "UPDATE views SET ack_seq = CASE WHEN ack_seq < ? THEN ? ELSE ack_seq END WHERE name=?",
+                (int(payload["ack_seq"]), int(payload["ack_seq"]), str(payload["name"])),
+            )
+            return
+
+        if kind == "view_release":
+            conn.execute("DELETE FROM views WHERE name=?", (str(payload["name"]),))
+            return
+
+        if kind == "switch_commit":
+            self._upsert_meta(conn, "last_switch_id", str(payload.get("switch_id", "")))
+            self._upsert_meta(conn, "last_switch_epoch", str(int(payload.get("epoch", 0))))
+            self._upsert_meta(conn, "last_switch_position", str(position))
+            return
+
+        raise ReplicationDivergence(f"unknown replication journal kind: {kind!r}")
+
+    def replication_lag(self) -> dict[str, int]:
+        """Return ``{applied_position, journal_end, lag}`` for a replica."""
+        applied = self.applied_position()
+        end = self.journal_end()
+        return {"applied_position": applied, "journal_end": end, "lag": max(0, end - applied)}
 
     # ------------------------------------------------------------------ maintenance
 
@@ -789,6 +1817,9 @@ class SnapshotStore:
             floor_row = conn.execute("SELECT COALESCE(MIN(ack_seq), 0) FROM views").fetchone()
             floor = int(floor_row[0])
             deleted = int(conn.execute("DELETE FROM changes WHERE seq <= ?", (floor,)).rowcount)
+            # Durable reclamation floor lets recovery validate the retained log
+            # as a contiguous suffix and keeps sequence allocation monotonic.
+            self._upsert_meta(conn, "changes_reclaimed_through", str(floor))
             # Auto snapshots of released views are no longer referenced.
             conn.execute(
                 "DELETE FROM snapshots WHERE snapshot_id NOT IN (SELECT snapshot_id FROM views) "
@@ -930,7 +1961,7 @@ class ViewFolder:
     split across reads) fold correctly against the episode's real type.
     """
 
-    __slots__ = ("_baseline", "_paths", "_last_seq")
+    __slots__ = ("_baseline", "_last_seq", "_paths")
 
     def __init__(self, baseline: Mapping[str, DirEntry]) -> None:
         self._baseline: dict[str, DirEntry] = dict(baseline)
@@ -1003,7 +2034,7 @@ class _PathFolder:
     * an in-place type change yields a deletion followed by a creation.
     """
 
-    __slots__ = ("alive", "episode_type", "buffered", "buffered_delivered", "observed")
+    __slots__ = ("alive", "buffered", "buffered_delivered", "episode_type", "observed")
 
     def __init__(self, baseline: DirEntry | None) -> None:
         self.alive: bool = baseline is not None

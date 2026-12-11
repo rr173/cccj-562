@@ -325,6 +325,34 @@ class TestReclamation:
         store.garbage_collect()
         assert all(s.snapshot_id != snapshot_id for s in store.list_snapshots())
 
+    def test_full_reclaim_then_reopen_keeps_state_and_sequence(self, tmp_path: str) -> None:
+        directory = os.path.join(tmp_path, "tree")
+        os.makedirs(directory)
+        database = os.path.join(tmp_path, "state.db")
+        store = SnapshotStore(database, directory)
+        store.reconcile({"a": entry("a", size=1)})
+        view = store.create_view("v")
+        for index in range(3):
+            store.record_change(OP_MODIFIED, "a", entry("a", size=10 + index))
+        view.read_changes()
+        view.ack(store.high_watermark())
+        # Every view has acked through the tip: the whole prefix is reclaimable.
+        assert store.garbage_collect() == 4
+        assert store.change_count() == 0
+        store.close()
+
+        reopened = SnapshotStore.reopen(database, directory)
+        try:
+            # The derived current state survived reclamation and recovery.
+            assert reopened.current_entries()["a"].size == 12
+            # Logical sequence allocation must not restart at 1 after the log
+            # was reclaimed -- identity stays monotonic for replication.
+            next_seq = reopened.record_change(OP_MODIFIED, "a", entry("a", size=99))
+            assert next_seq == 5
+            assert reopened.high_watermark() == 5
+        finally:
+            reopened.close()
+
 
 # -------------------------------------------------------------------------- maintenance
 

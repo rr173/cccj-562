@@ -188,3 +188,71 @@ loopback HTTP sockets; the subprocess scenario is wrapped by
 ``tests/persistence/test_failover_e2e.py`` and runs with
 ``WATCHDOG_RUN_DUAL_E2E=1``.
 
+Inspection batches and reports
+------------------------------
+
+A fixed view answers "what did this sub-directory contain at a point in
+time?", but an inspection workflow also needs to *record* per-file work results
+and *publish* a complete report backed by one consistent state. The
+:class:`~watchdog.persistence.inspection.InspectionController` (also reachable
+as :attr:`~watchdog.persistence.store.SnapshotStore.inspection` and through
+small methods on the store) layers that onto a single index instance:
+
+.. code-block:: python
+
+    from watchdog.persistence import SnapshotStore
+
+    store = SnapshotStore("/var/lib/index/state.db", "/srv/tree")
+    batch = store.open_inspection_batch("docs")     # relative sub-directory
+    for file in store.inspection_manifest(batch.batch_id).files:
+        verdict = inspect("/srv/tree/" + file.path)
+        store.record_inspection_result(batch.batch_id, file.path, verdict)
+    report = store.publish_inspection_report(batch.batch_id)
+    later = store.get_inspection_report(report.report_id)
+
+A batch materializes the files of the relative directory and every nested
+sub-directory (relative path, size, modification time; directories themselves
+are not inspected). The manifest is fixed at creation, so later changes never
+alter it.
+
+Recording the same textual result twice succeeds; recording a *different*
+result for the same file raises
+:class:`~watchdog.persistence.inspection.InspectionConflict`. Publication
+requires a verdict for every listed file and rejects a *stale* batch: any
+committed change since creation that affects a file in scope, adds one, or
+removes one, makes the batch stale. A directory's own metadata (size/mtime),
+creation of an empty sub-directory, and changes outside the scope never stale
+it. The report copies its manifest and results into report-owned rows inside
+one transaction, so later changes, reclamation, checkpoint or vacuum cannot
+alter it; retrying a publication returns the original report id.
+
+When a batch went stale, past work is preserved:
+
+.. code-block:: python
+
+    outcome = store.reopen_inspection_batch(batch.batch_id)
+    # outcome.batch is a new batch at the current state; outcome.carried lists
+    # files whose old verdict still applies; outcome.reset lists files that
+    # must be inspected again.
+
+A verdict is carried over only when the file is still listed with exactly the
+attributes that were inspected *and* no committed change touched its path since
+the original batch was created. A file deleted and recreated under the same
+name, a file modified and restored to the identical size/mtime, and a newly
+created file all require fresh work; a removed file is absent from the new
+manifest. The original batch keeps its manifest and results, and a published
+report remains readable.
+
+This discrimination does not depend on the change log still being retained. Every
+committed change atomically updates a durable per-path marker
+(``path_versions``: newest generation, newest operation, newest deletion and
+its entry type). Reclamation of the log therefore never erases the evidence a
+batch needs, even after ordinary consumers acknowledged the changes away.
+
+Over the index HTTP API the same workflow is available as
+``POST /v1/inspections``, ``GET /v1/inspections/{id}/manifest``,
+``POST /v1/inspections/{id}/results``, ``POST /v1/inspections/{id}/publish``,
+``POST /v1/inspections/{id}/reopen`` and ``GET /v1/reports/{id}``. Staleness,
+missing results and conflicting verdicts map to non-retryable ``409``
+responses; unknown batches and reports are ``404``.
+

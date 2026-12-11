@@ -36,3 +36,31 @@ design and usage notes.
 .. autoclass:: watchdog.persistence.watcher.PersistentDirectoryWatcher
    :members:
    :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.InspectionController
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.InspectionBatchInfo
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.BatchManifest
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.InspectionReport
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.PublishStatus
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.CarryOver
+   :members:
+   :show-inheritance:
+
+.. autoclass:: watchdog.persistence.inspection.InspectedFile
+   :members:
+   :show-inheritance:

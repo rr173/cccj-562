@@ -58,6 +58,15 @@ from watchdog.persistence.scanner import TYPE_FILE, DirEntry
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
+    from watchdog.persistence.inspection import (
+        BatchManifest,
+        CarryOver,
+        InspectionBatchInfo,
+        InspectionController,
+        InspectionReport,
+        PublishStatus,
+    )
+
 #: Change operation markers.
 OP_CREATED = "created"
 OP_MODIFIED = "modified"
@@ -72,7 +81,11 @@ SOURCE_REQUEST = "request"
 #: Prefix for snapshots that back named views.
 _VIEW_SNAPSHOT_PREFIX = "__view__:"
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
+
+#: Inspection batch lifecycle markers.
+INSPECTION_OPEN = "open"
+INSPECTION_PUBLISHED = "published"
 
 #: Cluster roles persisted in ``meta['cluster_role']``.
 ROLE_ACTIVE = "active"
@@ -125,6 +138,76 @@ CREATE TABLE IF NOT EXISTS views (
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+-- Durable per-path change evidence, maintained in the same transaction as
+-- every change batch. ``generation`` increments on every committed change that
+-- affects the path, and ``last_op`` / ``last_seq`` describe the newest one.
+-- Rows survive change-log reclamation, and a deletion leaves a tombstone, so an
+-- inspection batch can always tell whether a path changed since its creation
+-- even after the ordinary consumers acknowledged the history away.
+CREATE TABLE IF NOT EXISTS path_versions (
+    path        TEXT PRIMARY KEY,
+    generation  INTEGER NOT NULL,
+    last_op     TEXT NOT NULL,
+    last_seq    INTEGER NOT NULL,
+    entry_type  TEXT NOT NULL,
+    delete_seq  INTEGER,
+    delete_type TEXT
+);
+
+-- Inspection batches opened over a relative sub-directory. A batch is anchored
+-- at the change-log sequence and its state generation visible when it was
+-- created; both are needed because reclamation can remove log rows.
+CREATE TABLE IF NOT EXISTS inspection_batches (
+    batch_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    directory       TEXT NOT NULL,
+    anchor_seq      INTEGER NOT NULL,
+    state_generation INTEGER NOT NULL,
+    previous_batch  INTEGER,
+    created_at      REAL NOT NULL
+);
+
+-- Frozen file manifest of a batch (directories are not inspected).
+CREATE TABLE IF NOT EXISTS inspection_files (
+    batch_id  INTEGER NOT NULL REFERENCES inspection_batches(batch_id) ON DELETE CASCADE,
+    path      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime_ns  INTEGER NOT NULL,
+    PRIMARY KEY (batch_id, path)
+);
+
+-- One textual verdict per listed file. The verdict is bound to the attributes
+-- the file had when it was listed.
+CREATE TABLE IF NOT EXISTS inspection_results (
+    batch_id  INTEGER NOT NULL REFERENCES inspection_batches(batch_id) ON DELETE CASCADE,
+    path      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime_ns  INTEGER NOT NULL,
+    result    TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (batch_id, path)
+);
+
+-- Published inspection reports. A report materializes its own copy of the
+-- manifest and the results so it is immutable and reclaimable, and the
+-- ``publish_key`` makes a retried publication resolve to the same report.
+CREATE TABLE IF NOT EXISTS inspection_reports (
+    report_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id     INTEGER NOT NULL,
+    directory    TEXT NOT NULL,
+    publish_key  TEXT NOT NULL UNIQUE,
+    file_count   INTEGER NOT NULL,
+    published_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inspection_report_files (
+    report_id INTEGER NOT NULL REFERENCES inspection_reports(report_id) ON DELETE CASCADE,
+    path      TEXT NOT NULL,
+    size      INTEGER NOT NULL,
+    mtime_ns  INTEGER NOT NULL,
+    result    TEXT NOT NULL,
+    PRIMARY KEY (report_id, path)
 );
 
 -- Gapless global commit log used by logical replication. Exactly one row is
@@ -621,6 +704,24 @@ class SnapshotStore:
             SnapshotStore._upsert_meta(conn, "change_seq_hwm", str(int(seq)))
 
     @staticmethod
+    def _adopt_batch_generations(conn: sqlite3.Connection, rows: list[dict[str, Any]]) -> None:
+        """Move the path-generation watermark past replicated change rows.
+
+        The per-path history of a replicated row is written by
+        :meth:`_apply_change_row_locked` with the primary-assigned sequence, so
+        only the durable ``state_generation`` watermark needs to follow.
+        """
+        table_max = int(
+            conn.execute("SELECT COALESCE(MAX(generation), 0) FROM path_versions").fetchone()[0]
+        )
+        meta_row = conn.execute("SELECT value FROM meta WHERE key='state_generation'").fetchone()
+        meta_hwm = int(meta_row[0]) if meta_row is not None else 0
+        latest = max(table_max, meta_hwm)
+        for row in rows:
+            latest = max(latest, int(row.get("seq") or 0))
+        SnapshotStore._upsert_meta(conn, "state_generation", str(latest))
+
+    @staticmethod
     def _append_journal_locked(
         conn: sqlite3.Connection,
         kind: str,
@@ -687,6 +788,91 @@ class SnapshotStore:
         """Whether this replica has received its initial full dump."""
         return self.get_meta("repl_bootstrapped") == "1"
 
+    @classmethod
+    def _path_version_values(cls, row: Mapping[str, Any]) -> tuple[int, str, int, str, int | None, str | None]:
+        """Return the marker columns for one change row."""
+        op = str(row["operation"])
+        etype = str(row.get("entry_type") or TYPE_FILE)
+        seq = int(row["seq"])
+        return (
+            seq,
+            op,
+            seq,
+            etype,
+            seq if op == OP_DELETED else None,
+            etype if op == OP_DELETED else None,
+        )
+
+    @staticmethod
+    def _backfill_path_versions(conn: sqlite3.Connection) -> None:
+        """Rebuild the per-path history markers from the retained change log.
+
+        The markers are the durable evidence an inspection batch uses to decide
+        whether a result is still valid. Older databases (and a torn derived
+        marker table) are healed from the retained, gapless log; reclamation
+        may have removed older rows, but the newest change of every path that
+        was ever committed after the reclamation floor is still present.
+        """
+        generation_row = conn.execute(
+            "SELECT value FROM meta WHERE key='state_generation'"
+        ).fetchone()
+        generation = int(generation_row[0]) if generation_row is not None else 0
+        conn.execute("DELETE FROM path_versions")
+        rows = conn.execute(
+            "SELECT seq, operation, path, entry_type FROM changes ORDER BY seq"
+        ).fetchall()
+        for seq, operation, path, entry_type in rows:
+            values = SnapshotStore._path_version_values(
+                {"seq": seq, "operation": operation, "entry_type": entry_type}
+            )
+            conn.execute(
+                "INSERT INTO path_versions(path, generation, last_op, last_seq, entry_type, "
+                "delete_seq, delete_type) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET "
+                "generation=excluded.generation, last_op=excluded.last_op, "
+                "last_seq=excluded.last_seq, entry_type=excluded.entry_type, "
+                "delete_seq=COALESCE(excluded.delete_seq, path_versions.delete_seq), "
+                "delete_type=COALESCE(excluded.delete_type, path_versions.delete_type)",
+                (path, *values),
+            )
+        if rows:
+            generation = max(generation, int(rows[-1][0]))
+        hwm_row = conn.execute("SELECT value FROM meta WHERE key='change_seq_hwm'").fetchone()
+        if hwm_row is not None:
+            generation = max(generation, int(hwm_row[0] or 0))
+        SnapshotStore._upsert_meta(conn, "state_generation", str(generation))
+
+    def path_versions(self) -> dict[str, dict[str, Any]]:
+        """Return every path's durable change evidence.
+
+        Each value has ``generation``, ``last_op``, ``last_seq``,
+        ``entry_type``, ``delete_seq`` and ``delete_type``. The evidence
+        survives change-log reclamation and is what inspection batches use to
+        decide whether a recorded result still applies.
+        """
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                "SELECT path, generation, last_op, last_seq, entry_type, delete_seq, delete_type "
+                "FROM path_versions"
+            ).fetchall()
+        return {
+            row[0]: {
+                "generation": int(row[1]),
+                "last_op": str(row[2]),
+                "last_seq": int(row[3]),
+                "entry_type": str(row[4]),
+                "delete_seq": None if row[5] is None else int(row[5]),
+                "delete_type": row[6],
+            }
+            for row in rows
+        }
+
+
+    def state_generation(self) -> int:
+        """Highest path-generation committed so far (``0`` for a fresh store)."""
+        value = self.get_meta("state_generation")
+        return int(value or "0")
+
     def _recover(self) -> None:
         """Validate on-disk state and self-heal derived tables.
 
@@ -730,6 +916,25 @@ class SnapshotStore:
             if entries_watermark < log_watermark:
                 self._rebuild_entries(conn)
                 self._upsert_meta(conn, "entries_seq", str(log_watermark))
+
+            if self._needs_version_backfill(conn):
+                self._backfill_path_versions(conn)
+
+    @staticmethod
+    def _needs_version_backfill(conn: sqlite3.Connection) -> bool:
+        """Whether the per-path change markers must be rebuilt from the log."""
+        if conn.execute("SELECT 1 FROM path_versions LIMIT 1").fetchone() is None:
+            # An empty marker table is normal only when no change was ever made.
+            return bool(conn.execute("SELECT 1 FROM changes LIMIT 1").fetchone())
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key='state_generation'"
+        ).fetchone()
+        marker_max = int(
+            conn.execute("SELECT COALESCE(MAX(generation), 0) FROM path_versions").fetchone()[0]
+        )
+        if row is None:
+            return True
+        return int(row[0] or 0) < marker_max
 
     @staticmethod
     def _rebuild_entries(conn: sqlite3.Connection) -> None:
@@ -1108,6 +1313,25 @@ class SnapshotStore:
                         "created_at": now,
                     }
                 )
+        # Durable per-path evidence, written in the same transaction as the
+        # change rows. ``generation`` is the assignment sequence of the newest
+        # change of that path, so it is globally comparable and survives the
+        # reclamation of the change log itself. ``delete_seq`` remembers the
+        # last committed deletion of the path so that a later recreation is
+        # recognizable as a replacement even after the log row was reclaimed.
+        for row in rows:
+            conn.execute(
+                "INSERT INTO path_versions(path, generation, last_op, last_seq, entry_type, "
+                "delete_seq, delete_type) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET "
+                "generation=excluded.generation, last_op=excluded.last_op, "
+                "last_seq=excluded.last_seq, entry_type=excluded.entry_type, "
+                "delete_seq=COALESCE(excluded.delete_seq, path_versions.delete_seq), "
+                "delete_type=COALESCE(excluded.delete_type, path_versions.delete_type)",
+                (row["path"], *SnapshotStore._path_version_values(row)),
+            )
+        if rows:
+            self._upsert_meta(conn, "state_generation", str(int(rows[-1]["seq"])))
         self._upsert_meta(conn, "change_seq_hwm", str(next_seq))
         return rows
 
@@ -1154,6 +1378,15 @@ class SnapshotStore:
                 "entry_type=excluded.entry_type, size=excluded.size, mtime_ns=excluded.mtime_ns",
                 (row["path"], row["entry_type"], int(row["size"]), int(row["mtime_ns"])),
             )
+        conn.execute(
+            "INSERT INTO path_versions(path, generation, last_op, last_seq, entry_type, "
+            "delete_seq, delete_type) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO UPDATE SET "
+            "generation=excluded.generation, last_op=excluded.last_op, "
+            "last_seq=excluded.last_seq, entry_type=excluded.entry_type, "
+            "delete_seq=COALESCE(excluded.delete_seq, path_versions.delete_seq), "
+            "delete_type=COALESCE(excluded.delete_type, path_versions.delete_type)",
+            (row["path"], *SnapshotStore._path_version_values(row)),
+        )
 
     def reconcile(
         self,
@@ -1464,6 +1697,30 @@ class SnapshotStore:
                         "SELECT request_id, operation, path, seq, result_json, position, created_at "
                         "FROM committed_requests ORDER BY request_id"
                     ).fetchall()],
+                    "path_versions": [list(r) for r in conn.execute(
+                        "SELECT path, generation, last_op, last_seq, entry_type, delete_seq, delete_type "
+                        "FROM path_versions ORDER BY path"
+                    ).fetchall()],
+                    "inspection_batches": [list(r) for r in conn.execute(
+                        "SELECT batch_id, directory, anchor_seq, state_generation, previous_batch, "
+                        "created_at FROM inspection_batches ORDER BY batch_id"
+                    ).fetchall()],
+                    "inspection_files": [list(r) for r in conn.execute(
+                        "SELECT batch_id, path, size, mtime_ns FROM inspection_files "
+                        "ORDER BY batch_id, path"
+                    ).fetchall()],
+                    "inspection_results": [list(r) for r in conn.execute(
+                        "SELECT batch_id, path, size, mtime_ns, result, updated_at "
+                        "FROM inspection_results ORDER BY batch_id, path"
+                    ).fetchall()],
+                    "inspection_reports": [list(r) for r in conn.execute(
+                        "SELECT report_id, batch_id, directory, publish_key, file_count, published_at "
+                        "FROM inspection_reports ORDER BY report_id"
+                    ).fetchall()],
+                    "inspection_report_files": [list(r) for r in conn.execute(
+                        "SELECT report_id, path, size, mtime_ns, result "
+                        "FROM inspection_report_files ORDER BY report_id, path"
+                    ).fetchall()],
                     "journal": [list(r) for r in conn.execute(
                         "SELECT position, kind, payload, created_at FROM replication_journal ORDER BY position"
                     ).fetchall()],
@@ -1496,12 +1753,18 @@ class SnapshotStore:
             # stream yet. Wipe any partial contents so a retried bootstrap is
             # also safe.
             for table in (
+                "inspection_report_files",
+                "inspection_reports",
+                "inspection_results",
+                "inspection_files",
+                "inspection_batches",
+                "path_versions",
                 "replication_journal",
                 "committed_requests",
                 "changes",
                 "snapshot_entries",
-                "snapshots",
                 "views",
+                "snapshots",
                 "entries",
             ):
                 conn.execute(f"DELETE FROM {table}")
@@ -1543,6 +1806,39 @@ class SnapshotStore:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 [tuple(r) for r in dump.get("requests", [])],
             )
+            conn.executemany(
+                "INSERT INTO path_versions(path, generation, last_op, last_seq, entry_type, "
+                "delete_seq, delete_type) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("path_versions", [])],
+            )
+            if not dump.get("path_versions"):
+                # Older dumps carry no markers: derive them from the retained
+                # change log so the replica can serve inspection batches.
+                self._backfill_path_versions(conn)
+            conn.executemany(
+                "INSERT INTO inspection_batches(batch_id, directory, anchor_seq, state_generation, "
+                "previous_batch, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("inspection_batches", [])],
+            )
+            conn.executemany(
+                "INSERT INTO inspection_files(batch_id, path, size, mtime_ns) VALUES (?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("inspection_files", [])],
+            )
+            conn.executemany(
+                "INSERT INTO inspection_results(batch_id, path, size, mtime_ns, result, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("inspection_results", [])],
+            )
+            conn.executemany(
+                "INSERT INTO inspection_reports(report_id, batch_id, directory, publish_key, file_count, "
+                "published_at) VALUES (?, ?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("inspection_reports", [])],
+            )
+            conn.executemany(
+                "INSERT INTO inspection_report_files(report_id, path, size, mtime_ns, result) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [tuple(r) for r in dump.get("inspection_report_files", [])],
+            )
             for position, kind, payload, created_at in dump.get("journal", []):
                 conn.execute(
                     "INSERT INTO replication_journal(position, kind, payload, created_at) VALUES (?, ?, ?, ?)",
@@ -1558,6 +1854,15 @@ class SnapshotStore:
             self._upsert_meta(conn, "entries_seq", str(max_change))
             self._upsert_meta(conn, "change_seq_hwm", str(max(hwm, max_change)))
             self._upsert_meta(conn, "changes_reclaimed_through", str(reclaimed))
+            dump_state_generation = int(dump_meta.get("state_generation") or 0)
+            marker_max = int(
+                conn.execute("SELECT COALESCE(MAX(generation), 0) FROM path_versions").fetchone()[0]
+            )
+            self._upsert_meta(
+                conn,
+                "state_generation",
+                str(max(dump_state_generation, marker_max, max_change)),
+            )
             self._upsert_meta(conn, "repl_bootstrapped", "1")
             self._upsert_meta(conn, "repl_applied_position", str(journal_end))
         return journal_end
@@ -1669,6 +1974,7 @@ class SnapshotStore:
             max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
             self._upsert_meta(conn, "entries_seq", str(max_seq))
             self._advance_seq_hwm(conn, max_seq)
+            self._adopt_batch_generations(conn, list(payload["rows"]))
             return
 
         if kind == "request_write":
@@ -1710,6 +2016,7 @@ class SnapshotStore:
             max_seq = int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM changes").fetchone()[0])
             self._upsert_meta(conn, "entries_seq", str(max_seq))
             self._advance_seq_hwm(conn, max_seq)
+            self._adopt_batch_generations(conn, list(payload["rows"]))
             return
 
         if kind == "snapshot":
@@ -1872,6 +2179,75 @@ class SnapshotStore:
         """Number of change-log rows currently retained."""
         with self._read_tx() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0])
+
+    # ------------------------------------------------------------------ inspection
+
+    @property
+    def inspection(self) -> InspectionController:
+        """Inspection batch/report interface bound to this store.
+
+        The controller is stateless; returning a new one per access is cheap
+        and every operation is a single atomic transaction on this database.
+        """
+        from watchdog.persistence.inspection import InspectionController
+
+        return InspectionController(self)
+
+    def open_inspection_batch(
+        self,
+        directory: str,
+        *,
+        publish_key: str | None = None,
+    ) -> InspectionBatchInfo:
+        """Open a batch over *directory* (a relative path) and its sub-directories.
+
+        :param directory: Relative directory to inspect (``.`` for the root).
+        :param publish_key: Optional idempotency key remembered for the
+          eventual publication; ``publish`` uses it if no key is passed there.
+        :returns: The new batch metadata.
+        """
+        return self.inspection.open_batch(directory, publish_key=publish_key)
+
+    def record_inspection_result(self, batch_id: int, path: str, result: str) -> None:
+        """Record a textual verdict for one file of a batch.
+
+        Repeating the identical verdict succeeds; a different verdict raises
+        :class:`~watchdog.persistence.inspection.InspectionConflict`.
+        """
+        self.inspection.record_result(batch_id, path, result)
+
+    def publish_inspection_report(
+        self,
+        batch_id: int,
+        publish_key: str | None = None,
+    ) -> PublishStatus:
+        """Publish a batch as an immutable report and return its report id.
+
+        Retrying the same publication returns the original report id. A stale
+        batch (its scope changed since creation) or a batch with files lacking
+        results is rejected.
+        """
+        return self.inspection.publish(batch_id, publish_key)
+
+    def get_inspection_report(self, report_id: int) -> InspectionReport:
+        """Return an immutable published report by id."""
+        return self.inspection.get_report(report_id)
+
+    def get_inspection_batch(self, batch_id: int) -> InspectionBatchInfo:
+        """Return metadata for an open or published batch."""
+        return self.inspection.get_batch(batch_id)
+
+    def inspection_manifest(self, batch_id: int) -> BatchManifest:
+        """Return the fixed file manifest and recorded verdicts of a batch."""
+        return self.inspection.manifest(batch_id)
+
+    def reopen_inspection_batch(self, batch_id: int) -> CarryOver:
+        """Start a new batch continuing a stale one, carrying valid verdicts."""
+        return self.inspection.reopen_batch(batch_id)
+
+    def find_inspection_report(self, publish_key: str) -> PublishStatus | None:
+        """Resolve a publication by its idempotency key (``None`` if unknown)."""
+        return self.inspection.find_report(publish_key)
 
 
 # ---------------------------------------------------------------------- helpers

@@ -17,6 +17,11 @@ directory monitoring:
 * :mod:`watchdog.persistence.watcher`
     A high-level service wiring an in-memory watchdog observer to the store,
     including background reconciliation and database maintenance.
+* :mod:`watchdog.persistence.inspection`
+    Inspection batches over a fixed sub-directory view, per-file textual
+    verdicts with conflict detection, staleness detection against the durable
+    change history, continuation of a stale batch with valid results carried
+    over, and immutable published reports.
 
 The storage guarantees are:
 
@@ -28,11 +33,30 @@ The storage guarantees are:
 * Every write is a single SQLite transaction with ``synchronous=FULL`` on a
   WAL database, so a process exit in the middle of a batch never leaves a
   partially applied batch visible and never loses previously committed work.
+* Inspection staleness and carry-over decisions use a per-path change marker
+  written in the same transaction as every change, so they stay correct after
+  the change log was reclaimed.
 """
 
 from __future__ import annotations
 
 from watchdog.persistence.cluster import SwitchController, SwitchOutcome
+from watchdog.persistence.inspection import (
+    BatchManifest,
+    BatchStale,
+    CarryOver,
+    InspectionAlreadyPublished,
+    InspectionBatchInfo,
+    InspectionBatchNotFound,
+    InspectionConflict,
+    InspectionController,
+    InspectionError,
+    InspectionReport,
+    InspectionReportNotFound,
+    InspectedFile,
+    MissingResults,
+    PublishStatus,
+)
 from watchdog.persistence.reconcile import Reconciler, ReconcileResult
 from watchdog.persistence.replication import IndexHttpClient, Replicator
 from watchdog.persistence.scanner import DirEntry, scan_tree
@@ -48,11 +72,25 @@ from watchdog.persistence.store import (
 from watchdog.persistence.watcher import PersistentDirectoryWatcher
 
 __all__ = [
+    "BatchManifest",
+    "BatchStale",
+    "CarryOver",
     "ChangeRecord",
     "DirEntry",
     "IndexHttpClient",
     "IndexService",
+    "InspectionAlreadyPublished",
+    "InspectionBatchInfo",
+    "InspectionBatchNotFound",
+    "InspectionConflict",
+    "InspectionController",
+    "InspectionError",
+    "InspectionReport",
+    "InspectionReportNotFound",
+    "InspectedFile",
+    "MissingResults",
     "PersistentDirectoryWatcher",
+    "PublishStatus",
     "ReconcileResult",
     "Reconciler",
     "Replicator",

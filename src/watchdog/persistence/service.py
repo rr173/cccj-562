@@ -33,6 +33,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from watchdog.persistence.replication import IndexHttpClient
+from watchdog.persistence.inspection import (
+    BatchStale,
+    InspectionAlreadyPublished,
+    InspectionBatchNotFound,
+    InspectionConflict,
+    InspectionError,
+    InspectionReportNotFound,
+    MissingResults,
+)
 from watchdog.persistence.store import (
     OP_CREATED,
     OP_DELETED,
@@ -509,6 +518,94 @@ class IndexService:
             return {"action": action, "busy": busy, "log_frames": frames}
         raise ServiceHttpError(400, {"error": f"unknown maintenance action {action!r}"})
 
+    # ------------------------------------------------------------------ inspection
+
+    def open_inspection_batch_payload(
+        self, directory: str, publish_key: str | None
+    ) -> dict[str, Any]:
+        self._require_active()
+        batch = self.store.open_inspection_batch(directory, publish_key=publish_key)
+        manifest = self.store.inspection_manifest(batch.batch_id)
+        return {
+            **asdict(batch),
+            "files": [asdict(file) for file in manifest.files],
+            "pending": manifest.pending,
+        }
+
+    def inspection_manifest_payload(self, batch_id: int) -> dict[str, Any]:
+        batch = self.store.get_inspection_batch(batch_id)
+        manifest = self.store.inspection_manifest(batch_id)
+        return {
+            "batch": asdict(batch),
+            "files": [asdict(file) for file in manifest.files],
+            "results": manifest.results,
+            "pending": manifest.pending,
+            "stale": self.store.inspection.is_stale(batch_id),
+        }
+
+    def record_inspection_result_payload(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_active()
+        batch_id = body.get("batch_id")
+        path = body.get("path")
+        result = body.get("result")
+        if not isinstance(batch_id, int):
+            raise ServiceHttpError(400, {"error": "batch_id (integer) required"})
+        if not isinstance(path, str) or not path:
+            raise ServiceHttpError(400, {"error": "path required"})
+        if not isinstance(result, str):
+            raise ServiceHttpError(400, {"error": "result (string) required"})
+        self.store.record_inspection_result(batch_id, path, result)
+        manifest = self.store.inspection_manifest(batch_id)
+        return {
+            "batch_id": batch_id,
+            "path": path,
+            "recorded": True,
+            "pending": manifest.pending,
+        }
+
+    def publish_inspection_report_payload(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_active()
+        batch_id = body.get("batch_id")
+        if not isinstance(batch_id, int):
+            raise ServiceHttpError(400, {"error": "batch_id (integer) required"})
+        publish_key = body.get("publish_key")
+        status = self.store.publish_inspection_report(
+            batch_id, publish_key if isinstance(publish_key, str) and publish_key else None
+        )
+        return {
+            "report_id": status.report_id,
+            "batch_id": status.batch_id,
+            "directory": status.directory,
+            "file_count": status.file_count,
+            "published_at": status.published_at,
+            "duplicated": status.duplicated,
+        }
+
+    def inspection_report_payload(self, report_id: int) -> dict[str, Any]:
+        report = self.store.get_inspection_report(report_id)
+        return {
+            "report_id": report.report_id,
+            "batch_id": report.batch_id,
+            "directory": report.directory,
+            "publish_key": report.publish_key,
+            "file_count": report.file_count,
+            "published_at": report.published_at,
+            "files": [asdict(file) for file in report.files],
+            "results": report.results,
+        }
+
+    def reopen_inspection_batch_payload(self, body: dict[str, Any]) -> dict[str, Any]:
+        self._require_active()
+        batch_id = body.get("batch_id")
+        if not isinstance(batch_id, int):
+            raise ServiceHttpError(400, {"error": "batch_id (integer) required"})
+        outcome = self.store.reopen_inspection_batch(batch_id)
+        return {
+            "batch": asdict(outcome.batch),
+            "carried": outcome.carried,
+            "reset": outcome.reset,
+        }
+
 
 # ---------------------------------------------------------------------- HTTP handler
 
@@ -570,6 +667,51 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
             except PersistenceError as exc:
                 logger.exception("persistence error handling %s %s", method, path)
                 self._send_json(500, {"error": "persistence_error", "message": str(exc)})
+            except InspectionBatchNotFound as exc:
+                self._send_json(404, {"error": "inspection_batch_not_found", "batch_id": str(exc)})
+            except InspectionReportNotFound as exc:
+                self._send_json(404, {"error": "inspection_report_not_found", "report_id": str(exc)})
+            except BatchStale as exc:
+                self._send_json(
+                    409,
+                    {
+                        "error": "batch_stale",
+                        "batch_id": exc.batch_id,
+                        "paths": exc.paths,
+                        "retryable": False,
+                        "message": str(exc),
+                    },
+                )
+            except MissingResults as exc:
+                self._send_json(
+                    409,
+                    {
+                        "error": "missing_results",
+                        "paths": exc.paths,
+                        "retryable": False,
+                        "message": str(exc),
+                    },
+                )
+            except InspectionConflict as exc:
+                self._send_json(
+                    409,
+                    {"error": "inspection_conflict", "message": str(exc), "retryable": False},
+                )
+            except InspectionAlreadyPublished as exc:
+                self._send_json(
+                    409,
+                    {
+                        "error": "already_published",
+                        "batch_id": exc.batch_id,
+                        "report_id": exc.report_id,
+                        "retryable": False,
+                        "message": str(exc),
+                    },
+                )
+            except InspectionError as exc:
+                self._send_json(
+                    400, {"error": "inspection_error", "message": str(exc)}
+                )
             except Exception as exc:
                 logger.exception("unhandled error handling %s %s", method, path)
                 self._send_json(500, {"error": "internal", "message": f"{type(exc).__name__}: {exc}"})
@@ -697,6 +839,38 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
                     for path, e in svc.store.current_entries().items()
                 }
 
+            # ------------------------------------------------- inspection API
+            if path == "/v1/inspections" and method == "POST":
+                body = self._read_json()
+                directory = body.get("directory")
+                if not isinstance(directory, str) or not directory:
+                    raise ServiceHttpError(400, {"error": "directory required"})
+                publish_key = body.get("publish_key")
+                return svc.open_inspection_batch_payload(
+                    directory,
+                    publish_key if isinstance(publish_key, str) and publish_key else None,
+                )
+
+            if path.startswith("/v1/inspections/") and path.endswith("/manifest") and method == "GET":
+                batch_id = int(path[len("/v1/inspections/") : -len("/manifest")])
+                return svc.inspection_manifest_payload(batch_id)
+
+            if path.startswith("/v1/inspections/") and path.endswith("/results") and method == "POST":
+                body = self._read_json()
+                return svc.record_inspection_result_payload(body)
+
+            if path.startswith("/v1/inspections/") and path.endswith("/publish") and method == "POST":
+                body = self._read_json()
+                return svc.publish_inspection_report_payload(body)
+
+            if path.startswith("/v1/inspections/") and path.endswith("/reopen") and method == "POST":
+                body = self._read_json()
+                return svc.reopen_inspection_batch_payload(body)
+
+            if path.startswith("/v1/reports/") and method == "GET":
+                report_id = int(path[len("/v1/reports/") :])
+                return svc.inspection_report_payload(report_id)
+
             if path == "/v1/writes" and method == "POST":
                 return svc.write_payload(self._read_json())
 
@@ -721,6 +895,12 @@ def _make_handler(service: IndexService) -> type[BaseHTTPRequestHandler]:
                         "/v1/reader-sessions",
                         "/v1/snapshots",
                         "/v1/entries",
+                        "/v1/inspections",
+                        "/v1/inspections/{batch_id}/manifest",
+                        "/v1/inspections/{batch_id}/results",
+                        "/v1/inspections/{batch_id}/publish",
+                        "/v1/inspections/{batch_id}/reopen",
+                        "/v1/reports/{report_id}",
                         "/v1/writes",
                         "/v1/requests/{request_id}",
                     ],
